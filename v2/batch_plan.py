@@ -92,27 +92,45 @@ def path_of(plan_id: str) -> Path:
 
 def create(job_dict: dict, total: int, *, title: str = "", brand: str = "",
            account: str = "", flow: str = "review", mode: str = "convert",
-           size: int = BATCH_SIZE, device: str = "") -> dict:
+           size: int = BATCH_SIZE, device: str = "", auto: bool = False,
+           rows=None) -> dict:
     """총 건수를 배치로 쪼갠 계획을 만든다(아직 아무것도 큐에 넣지 않는다).
 
     · `start` 는 **convert(기존 글 수정)** 에서만 이어서 센다. create/검수용은
       이미 처리한 행이 조회에서 빠지므로 항상 1 이다(기존 CLI 동작 그대로).
+    · `auto=True` 면 배치가 끝날 때 **세션 확인을 거쳐 다음 배치로 이어서** 간다.
+      기본은 `False` = 지금까지와 똑같은 수동 진행이다.
+    · `rows` (실패 건 재실행) — 행 번호 목록을 주면 **10개 단위 배치를 유지한 채
+      배치마다 자기 행만** 받는다. 예전에는 같은 목록이 모든 배치에 복사돼
+      11건 이상이면 같은 행을 두 번 처리했다.
+      ★오름차순으로 정렬해 둔다 — `v2.run_production` 은 지정 행을 **시트 순서**로
+        처리하므로, 목록 순서와 처리 순서를 맞춰야 복구 계산이 어긋나지 않는다.
     """
+    row_list = sorted({int(r) for r in (rows or [])
+                       if str(r).strip().lstrip("-").isdigit()})
+    if row_list:
+        total = len(row_list)              # 행 목록이 있으면 그게 곧 총 건수다
     sizes = split(total, size)
     batches, done = [], 0
     for n, sz in enumerate(sizes, start=1):
         batches.append({
             "no": n, "size": sz,
-            "start": (1 + done) if (flow == "production" and mode == "convert") else 1,
+            "start": (1 + done) if (flow == "production" and mode == "convert"
+                                    and not row_list) else 1,
+            "rows": row_list[done:done + sz],   # 빈 목록 = 예전처럼 건수로만 돈다
             "login_job": "", "run_job": "",
             "status": PENDING if n == 1 else LOGIN_WAIT,
-            "published": 0, "error": "",
+            "published": 0, "published_rows": [], "error": "",
+            "attempt": 0,            # 제출 시도 번호(멱등성 키에 들어간다)
+            "auto_tried": False,     # ★이 배치에 자동 세션확인을 이미 걸었나
         })
         done += sz
     plan = {
         "id": new_plan_id(), "created_at": now_iso(), "title": title,
         "brand": brand, "account": account, "flow": flow, "mode": mode,
         "device": device,          # 이 계획을 실행할 PC(Agent)
+        "auto": bool(auto),        # 자동 연속 실행인가(없으면 수동 = 기존 동작)
+        "rev": 0,                  # 저장할 때마다 1 올라간다(탭 2개 충돌 판정)
         "total": int(total), "size": int(size), "sizes": sizes,
         "job": dict(job_dict or {}), "batches": batches, "index": 0,
         "status": RUNNING if batches else DONE,
@@ -121,11 +139,34 @@ def create(job_dict: dict, total: int, *, title: str = "", brand: str = "",
     return plan
 
 
+class PlanConflict(RuntimeError):
+    """다른 화면(탭)이 이 계획을 먼저 진행시켰다 — 덮어쓰지 않는다."""
+
+
 def save(plan: dict) -> dict:
+    """계획을 저장한다. `rev` 를 1 올린다(어느 쪽이 더 최신인지 가리는 기준)."""
+    plan["rev"] = int(plan.get("rev") or 0) + 1
     plan["updated_at"] = now_iso()
     _atomic_write(path_of(plan["id"]),
                   json.dumps(plan, ensure_ascii=False, indent=1))
     return plan
+
+
+def save_checked(plan: dict, *, expect_rev=None) -> dict:
+    """★디스크의 `rev` 가 내가 읽은 값과 같을 때만 저장한다(탭 2개 보호).
+
+    같지 않으면 **쓰지 않고** `PlanConflict` 를 던진다 — 다른 탭이 이미 진행시킨
+    상태를 내 판단으로 덮어쓰면 배치가 되돌아가거나 두 번 올라갈 수 있다.
+    ★제출은 **결정적 멱등성 키**로 막으므로 여기서 멈춰도 작업이 새로 생기거나
+      사라지지 않는다(같은 배치·같은 시도 = 같은 키 = 같은 작업).
+    """
+    want = int((plan.get("rev") if expect_rev is None else expect_rev) or 0)
+    disk = get(plan.get("id") or "")
+    if disk is not None and int(disk.get("rev") or 0) != want:
+        raise PlanConflict(
+            f"다른 화면이 이 계획을 먼저 진행시켰습니다 "
+            f"(내가 본 rev={want} / 지금 rev={int(disk.get('rev') or 0)})")
+    return save(plan)
 
 
 def get(plan_id: str) -> dict | None:
@@ -182,10 +223,21 @@ def cancel(plan: dict) -> dict:
 
 
 def job_for(plan: dict, batch: dict) -> dict:
-    """이 배치에서 큐에 넣을 Job dict — 건수/시작번호만 갈아끼운다."""
+    """이 배치에서 큐에 넣을 Job dict — 건수/시작번호/대상 행만 갈아끼운다.
+
+    ★행 목록이 있는 배치는 `--rows` 로 **그 배치의 행만** 넘긴다
+      (`v2.run_production` 은 `--rows` 가 있으면 count·start 를 무시한다).
+      목록이 없으면 예전과 똑같다.
+    """
     job = dict(plan.get("job") or {})
     job["count"] = int(batch.get("size") or 0)
-    if plan.get("flow") == "production":
+    rows = [int(r) for r in (batch.get("rows") or [])]
+    if rows:
+        job["rows"] = ",".join(str(r) for r in rows)
+        job["count"] = len(rows)
+        if plan.get("flow") == "production":
+            job["start"] = 1
+    elif plan.get("flow") == "production":
         job["start"] = int(batch.get("start") or 1)
     return job
 
@@ -197,13 +249,27 @@ JOB_DONE = "done"
 JOB_BAD = ("failed", "canceled")
 
 
-def advance(plan: dict, *, job_status, submit_run) -> tuple[dict, bool]:
+def advance(plan: dict, *, job_status, submit_run, submit_check=None,
+            done_rows=None) -> tuple[dict, bool]:
     """계획을 한 칸 진행시킨다. `(plan, 바뀌었나)`.
 
     · 첫 배치           → 바로 실행([실행 준비]에서 방금 로그인했으므로)
     · 로그인 끝남       → **그 배치 실행을 이어서** 큐에 넣는다
-    · 배치 실행 끝남    → 다음 배치는 `login_wait` 로 둔다(자동으로 시작하지 않는다)
+    · 배치 실행 끝남    → 다음 배치는 `login_wait` 로 둔다
     ★언제나 **한 배치만** 큐에 올라간다 — 동시에 도는 일이 없다.
+
+    자동 연속 실행(`plan["auto"]`) — 2026-11-27
+      `login_wait` 에서 `submit_check(batch)` 로 **세션 확인 작업**을 한 번 걸고
+      `logging_in` 으로 넘긴다. 그 뒤는 **기존 분기 그대로**다
+      (끝나면 실행 / 실패·취소면 `login_wait` 로 되돌아가 사람이 누른다).
+      ★자동 요청은 **배치당 한 번**(`auto_tried`)이고, `error` 가 남아 있는
+        배치에는 걸지 않는다 — 실패·취소·등록실패 뒤 같은 요청이 반복되는 것을
+        막는다. 수동 버튼(`mark_logging_in`)이 `error` 를 지우면 그 배치부터
+        다시 이어진다.
+      ★`submit_check` 가 없거나 `auto` 가 아니면 **예전과 100% 같다.**
+
+    `done_rows(job_id) -> [행번호]` — 그 배치가 **실제로 발행을 끝낸 시트 행**.
+      복구(`prepare_retry`)가 개수로 자르지 않고 이 목록으로 대상을 고른다.
     """
     if not is_open(plan):
         return plan, False
@@ -215,6 +281,22 @@ def advance(plan: dict, *, job_status, submit_run) -> tuple[dict, bool]:
     if batch["status"] == PENDING:
         batch["run_job"] = submit_run(batch)
         batch["status"] = RUNNING
+        return plan, True
+
+    if batch["status"] == LOGIN_WAIT:
+        #  ★수동 모드 · 자동 1회 소진 · 직전 오류 → **아무것도 하지 않는다**(사람 대기).
+        if (not plan.get("auto")) or submit_check is None \
+                or batch.get("auto_tried") or batch.get("error"):
+            return plan, False
+        #  ★먼저 세워 둔다 — 등록이 실패해도 같은 요청을 반복하지 않는다.
+        batch["auto_tried"] = True
+        try:
+            jid = submit_check(batch)
+        except Exception as exc:                               # noqa: BLE001
+            batch["error"] = f"세션 확인 작업을 등록하지 못했습니다 — {exc}"[:300]
+            return plan, True          # 상태를 저장해 자동 요청을 끝낸다
+        batch["login_job"] = jid
+        batch["status"] = LOGGING_IN
         return plan, True
 
     if batch["status"] == LOGGING_IN:
@@ -236,6 +318,15 @@ def advance(plan: dict, *, job_status, submit_run) -> tuple[dict, bool]:
             return plan, False
         code = rec.get("exit_code")
         batch["published"] = len(rec.get("published") or [])
+        #  ★**실제로 발행을 끝낸 시트 행 번호**를 남긴다 — 복구 때 개수로 자르지
+        #    않고 이 목록으로 대상을 고른다(행이 한 칸씩 밀리는 사고를 막는다).
+        if done_rows is not None:
+            try:
+                got = [int(r) for r in (done_rows(batch.get("run_job") or "") or [])]
+            except Exception:                                  # noqa: BLE001
+                got = []
+            if got:
+                batch["published_rows"] = got
 
         # ① 전부 성공 · ② 행 단위 실패만 있었다(exit 3) → **배치는 끝난 것**으로 보고
         #    다음 배치로 넘어간다. 행 실패가 배치·계획을 막지 않는다.
@@ -261,22 +352,60 @@ def advance(plan: dict, *, job_status, submit_run) -> tuple[dict, bool]:
     return plan, False
 
 
-def prepare_retry(plan: dict) -> dict:
-    """복구 대기 중인 배치를 **이미 발행된 만큼 건너뛰고** 다시 시작할 수 있게 만든다.
+def prepare_retry(plan: dict, *, done_rows=None) -> dict:
+    """복구 대기 중인 배치를 **이미 발행된 것은 건너뛰고** 다시 시작하게 만든다.
 
-    · convert(기존 글 수정) : 발행한 수만큼 `start` 를 밀고 `size` 를 줄인다.
-    · 그 외                : 이미 처리된 행은 조회에서 빠지므로 `size` 만 줄인다.
-    ★이미 성공한 건은 다시 실행되지 않는다.
+    대상을 고르는 기준 (2026-11-27)
+      · 행 목록이 있는 배치 → **실제로 발행을 끝낸 행 번호를 빼고** 남은 행만.
+        개수로 자르지 않으므로 행이 밀리지 않는다.
+      · 행 목록이 없으면    → 완료 행 번호의 **개수**(없으면 발행 URL 수)만큼
+        줄인다(검수용은 행 번호가 이벤트에 없다).
+      · convert 는 그만큼 `start` 를 민다(기존 동작).
+
+    ★잔여가 **0 이면 추가 발행을 하지 않는다** — 그 배치를 완료로 보고 다음으로
+      넘어간다. 예전에는 `max(1, …)` 때문에 10건을 다 발행한 뒤 복구하면
+      **의도치 않은 1건이 더 발행**됐다.
+    ★여기서 보는 '완료' 는 **발행 완료**다. 시트 기록 성공과는 다른 사실이며,
+      시트 기록 실패는 화면에 따로 표시한다(재발행하지 않는다).
     """
     batch = current(plan)
     if batch is None:
         return plan
-    done_here = int(batch.get("published") or 0)
-    batch["size"] = max(1, int(batch.get("size") or 0) - done_here)
-    if plan.get("flow") == "production" and plan.get("mode") == "convert":
-        batch["start"] = int(batch.get("start") or 1) + done_here
+    rows_all = [int(r) for r in (batch.get("rows") or [])]
+    src_rows = (batch.get("published_rows") or []) if done_rows is None else done_rows
+    done = sorted({int(r) for r in (src_rows or [])})
+    #  ★이 배치의 제출 시도 번호를 올린다 — 멱등성 키가 달라져 **다시 실행된다**.
+    batch["attempt"] = int(batch.get("attempt") or 0) + 1
+    if rows_all:
+        remain_rows = [r for r in rows_all if r not in set(done)]
+        remain = len(remain_rows)
+    else:
+        remain_rows = []
+        done_n = len(done) or int(batch.get("published") or 0)
+        remain = max(0, int(batch.get("size") or 0) - done_n)
+
+    if remain == 0:
+        #  ★발행은 다 끝났다 → 추가 발행 없이 이 배치를 완료로 둔다.
+        #    `size`·`published` 는 **그대로 둔다**(진행률이 줄어들면 안 된다).
+        batch["status"] = DONE
+        batch["run_job"] = ""
+        batch["error"] = "발행은 모두 끝났습니다(시트 기록은 따로 확인하세요)"
+        plan["index"] = int(plan.get("index") or 0) + 1
+        if plan["index"] >= len(plan.get("batches") or []):
+            plan["status"] = DONE
+        return save(plan)
+
+    if rows_all:
+        batch["rows"] = remain_rows
+    elif plan.get("flow") == "production" and plan.get("mode") == "convert":
+        batch["start"] = (int(batch.get("start") or 1)
+                          + (int(batch.get("size") or 0) - remain))
+    batch["size"] = remain
     batch["published"] = 0
+    batch["published_rows"] = []
     batch["run_job"] = ""
+    batch["error"] = ""                   # 수동 복구를 눌렀다 → 자동 게이트 해제
+    batch["auto_tried"] = False
     batch["status"] = LOGIN_WAIT          # 재로그인 후 이어서 실행
     return save(plan)
 

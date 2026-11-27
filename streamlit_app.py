@@ -180,7 +180,7 @@ def preview_rows(brand_id: str, flow: str, media: str, deficiency: str, kind: st
 # ══════════════════════════════════════════════════════════════════
 # 화면 버전 — 배포할 때마다 바뀐다. "지금 보는 게 최신인가" 를 눈으로 확인하려고 둔다.
 #   (클라우드는 새로고침해도 옛 화면이 잠깐 남을 수 있어, 이 번호로 가른다)
-APP_VERSION = "11-03 10:45"
+APP_VERSION = "11-27 12:52"
 
 
 def _job_has(field: str) -> bool:
@@ -296,6 +296,7 @@ def sync_address() -> None:
     # ★확인 대기 중인 멱등성 키는 `_address` 와 **무관하게** 항상 맞춘다
     #   (아래 early return 뒤에 두면 새로고침 복구가 안 된다).
     sync_pending_key()
+    sync_plan_key()
     want = st.session_state.pop("_address", None)
     if want is None:
         return
@@ -331,6 +332,34 @@ def sync_pending_key() -> None:
             return
         if st.query_params.get("pending") != key:
             st.query_params["pending"] = key
+    except Exception:                              # noqa: BLE001
+        pass
+
+
+def sync_plan_key() -> None:
+    """진행 중인 배치 계획 번호를 **주소에도** 남긴다(새로고침·재접속 복구용).
+
+    ★`st.session_state` 는 브라우저를 새로 고치면 사라진다. 주소(`?plan=…`)에
+      있으면 어느 계획을 보고 있었는지 정확히 되찾는다(열린 계획이 둘 이상일 때
+      '가장 최근' 을 집어 엉뚱한 계획을 붙잡는 일이 없다).
+    ★**열려 있는 계획만** 되살린다 — 닫은 계획이 다시 뜨면 안 된다.
+    """
+    try:
+        pid = str(st.session_state.get("plan_id") or "")
+        if pid:
+            if st.query_params.get("plan") != pid:
+                st.query_params["plan"] = pid
+            return
+        from_url = st.query_params.get("plan") or ""
+        if isinstance(from_url, (list, tuple)):
+            from_url = from_url[0] if from_url else ""
+        if not from_url:
+            return
+        got = batch_plan.get(str(from_url))
+        if got is not None and batch_plan.is_open(got):
+            st.session_state["plan_id"] = str(from_url)
+        else:
+            st.query_params.pop("plan", None)
     except Exception:                              # noqa: BLE001
         pass
 
@@ -500,7 +529,8 @@ def ensure_agent(store) -> bool:
 
 def submit_session_job(store, brand, account, action: str,
                        device_id: str = "", ref_tab: str = "",
-                       extra_args: list | None = None):
+                       extra_args: list | None = None,
+                       client_key: str = ""):
     """세션 작업(`--login` / `--check`)을 **내 PC 의 Agent** 앞으로 넣는다.
 
     ★어느 기준랜딩 탭인지도 함께 보낸다. 계정(세션 폴더)이 그 PC 에 아직
@@ -527,7 +557,8 @@ def submit_session_job(store, brand, account, action: str,
         title=f"{titles.get(action, action)} — {who}"
               + (f" ({got_id})" if got_id else ""),
         target_agent=device_id,
-        label=f"{titles.get(action, action)} 작업")
+        label=f"{titles.get(action, action)} 작업",
+        client_key=client_key)
 
 
 def resolve_account(brand, ref_tab: str):
@@ -570,7 +601,12 @@ def session_ready(store, rec: dict) -> dict:
     except Exception:                                          # noqa: BLE001
         return {}
     for ev in reversed(events or []):
-        if ev.get("stage") == "session_ready" or ev.get("name") == "session_ready":
+        #  ★`Log.event()` 가 만드는 키는 **`event`** 다(`v2/logger.py`).
+        #    예전에는 `stage`·`name` 만 봐서 이 이벤트를 한 번도 찾지 못하고 늘
+        #    아래 옛-Agent 폴백으로 떨어졌다 — `blog_verified` 를 볼 수 없었다.
+        if (ev.get("event") == "session_ready"
+                or ev.get("stage") == "session_ready"
+                or ev.get("name") == "session_ready"):
             return ev
     # 옛 Agent 는 이 응답을 보내지 않는다 — 작업이 성공했으면 준비된 것으로 본다
     return {"session_ready": True, "legacy": True}
@@ -740,48 +776,135 @@ def plan_results(store, plan: dict) -> dict:
     """
     by_row: dict = {}
     order: list = []
+    #  ★발행 완료와 **시트 기록 완료**는 서로 다른 사실이다 — 따로 센다.
+    #    · 실전용 : 행마다 `stage=sheet_mark_done` (ok/failed)
+    #    · 검수용 : 배치 끝에 한 번 `sheet_written {written, rows}`
+    sheet_ok: list = []
+    sheet_bad: list = []
+    bulk_written = 0
     for b in plan.get("batches") or []:
-        jid = b.get("run_job")
-        if not jid:
-            continue
-        events, _ = store.read_events(jid)
-        for e in events:
-            name = e.get("event")
-            if name not in ("published", "post_failed"):
-                continue
-            row = str(e.get("row") or e.get("no") or "")
-            item = {
-                "batch": b.get("no"),
-                "행": e.get("row") or "",
-                "순번": e.get("seq") or e.get("no") or "",
-                "utm_campaign": e.get("campaign") or "",
-                "블로그 URL": e.get("url") or e.get("blog_url") or "",
-            }
-            if name == "published":
-                item.update({"ok": True, "단계": "발행", "사유": ""})
-            else:
-                item.update({"ok": False,
-                             "단계": e.get("stage") or "post_build",
-                             "사유": e.get("reason") or "",
-                             "오류": (e.get("error") or "")[:200],
-                             "구분": "공통" if e.get("scope") == "common" else "행"})
-            if row not in by_row:
-                order.append(row)
-            prev = by_row.get(row)
-            # 한 번이라도 성공했으면 성공을 남긴다
-            by_row[row] = item if (prev is None or item["ok"] or not prev["ok"]) \
-                else prev
+        #  ★복구로 다시 돌린 배치는 옛 작업 번호가 `run_jobs` 에 쌓인다.
+        #    그것까지 읽어야 이미 발행한 건이 집계에서 사라지지 않는다.
+        jids = [j for j in ([b.get("run_job")] + list(b.get("run_jobs") or [])) if j]
+        for jid in jids:
+            events, _ = store.read_events(jid)
+            for e in events:
+                name = e.get("event")
+                if name == "stage" and e.get("stage") == "sheet_mark_done":
+                    row = str(e.get("row") or "")
+                    (sheet_ok if e.get("status") == "ok" else sheet_bad).append(row)
+                    continue
+                if name == "sheet_written":
+                    bulk_written += int(e.get("written") or 0)
+                    continue
+                if name not in ("published", "post_failed"):
+                    continue
+                row = str(e.get("row") or e.get("no") or "")
+                item = {
+                    "batch": b.get("no"),
+                    "행": e.get("row") or "",
+                    "순번": e.get("seq") or e.get("no") or "",
+                    "utm_campaign": e.get("campaign") or "",
+                    "블로그 URL": e.get("url") or e.get("blog_url") or "",
+                }
+                if name == "published":
+                    item.update({"ok": True, "단계": "발행", "사유": ""})
+                else:
+                    item.update({"ok": False,
+                                 "단계": e.get("stage") or "post_build",
+                                 "사유": e.get("reason") or "",
+                                 "오류": (e.get("error") or "")[:200],
+                                 "구분": "공통" if e.get("scope") == "common"
+                                         else "행"})
+                if row not in by_row:
+                    order.append(row)
+                prev = by_row.get(row)
+                # 한 번이라도 성공했으면 성공을 남긴다
+                by_row[row] = item if (prev is None or item["ok"]
+                                       or not prev["ok"]) else prev
     items = [by_row[r] for r in order]
     fails = [x for x in items if not x["ok"]]
-    return {"items": items, "ok": len([x for x in items if x["ok"]]),
+    ok_n = len([x for x in items if x["ok"]])
+    #  ★시트 기록 확인 수 — 실전용은 행 단위, 검수용은 일괄 기록 건수.
+    recorded = len({r for r in sheet_ok if r}) + int(bulk_written)
+    return {"items": items, "ok": ok_n,
             "fail": len(fails), "fails": fails,
-            "failed_rows": [str(x["행"]) for x in fails if x["행"]]}
+            "failed_rows": [str(x["행"]) for x in fails if x["행"]],
+            "sheet_recorded": min(recorded, ok_n),
+            "sheet_fail_rows": sorted({r for r in sheet_bad if r}),
+            "unrecorded": max(0, ok_n - recorded)}
 
 
-def advance_plan(store, plan: dict) -> dict:
+def plan_client_key(plan: dict, batch: dict, what: str) -> str:
+    """계획 제출용 **결정적** 멱등성 키 — 같은 배치·같은 시도면 언제나 같은 값.
+
+    ★이것이 중복 등록을 막는 핵심이다. 탭이 둘이어도, 계획 저장이 실패해 같은
+      배치를 다시 넣으려 해도 키가 같으므로 큐가 **기존 작업을 돌려준다**
+      (`queue_store.submit_checked` 는 키를 받으면 넣기 전에 먼저 조회한다).
+    ★의도한 재실행은 `batch["attempt"]` 가 올라가 **다른 키**가 된다.
+    """
+    return (f"plan:{plan.get('id') or '?'}:b{int(batch.get('no') or 0)}"
+            f":{what}:{int(batch.get('attempt') or 0)}")
+
+
+def published_rows_of(store, job_id: str) -> list:
+    """그 작업이 **실제로 발행을 끝낸 시트 행 번호**(순서 유지 · 중복 제거).
+
+    ★복구가 '발행 개수' 로 자르지 않고 이 목록으로 대상을 고른다. 실전용은
+      `published` 이벤트에 `row` 가 실려 온다. 검수용은 행 번호가 없어 빈 목록이다
+      (그때는 개수로 계산한다 — `batch_plan.prepare_retry`).
+    """
+    if not job_id:
+        return []
+    try:
+        events, _ = store.read_events(job_id)
+    except Exception:                                          # noqa: BLE001
+        return []
+    out: list = []
+    for e in events or []:
+        if e.get("event") != "published":
+            continue
+        raw = str(e.get("row") or "").strip()
+        if not raw.isdigit():
+            continue
+        row = int(raw)
+        if row not in out:
+            out.append(row)
+    return out
+
+
+def plan_session_ok(store, rec: dict) -> tuple[bool, str]:
+    """자동 진행 게이트 — `session_ready` **와** `blog_verified` 를 둘 다 본다.
+
+    ★작업이 `done` 인 것만으로 통과시키지 않는다. 옛 Agent(응답을 보내지 않는
+      버전)도 통과시키지 않는다 — 조용한 우회를 만들지 않기 위해서다. 통과하지
+      못하면 자동이 멈추고 **기존 수동 경로**로 떨어진다.
+    """
+    info = session_ready(store, rec) or {}
+    if not info.get("session_ready"):
+        return False, "PC 가 세션 확인 응답(session_ready)을 보내지 않았습니다"
+    if info.get("legacy"):
+        return False, ("이 PC 의 Agent 가 세션 확인 결과를 보내지 않습니다"
+                       "(옛 버전) — 직접 로그인해 주세요")
+    if not info.get("blog_verified"):
+        return False, ("발행 대상 블로그 대조(blog_verified)가 확인되지 "
+                       "않았습니다")
+    return True, ""
+
+
+def advance_plan(store, plan: dict, brand=None, account=None) -> dict:
     """큐 상태를 보고 계획을 한 칸 진행시킨다(화면을 그릴 때마다 호출).
 
     판단은 `v2.batch_plan.advance()` 가 하고, 여기서는 큐를 읽고/넣는 일만 한다.
+
+    ★자동 연속 실행(2026-11-27) — `plan["auto"]` 면 배치가 끝날 때 **세션 확인**
+      (`v2.session --check`, 세션이 살아 있으면 창이 뜨지 않는다)을 걸고, 그
+      작업이 `done` 이면서 `session_ready`·`blog_verified` 가 확인될 때만 다음
+      배치를 큐에 넣는다. 하나라도 어긋나면 `login_wait` 로 되돌아가 **사람이
+      누르는 기존 경로**가 된다.
+    ★한 렌더에서 **더 바뀔 것이 없을 때까지** 돌린다 — `advance()` 는 변화 한
+      건마다 돌려주므로 한 번만 부르면 '배치 종료 → 다음 배치 등록' 사이에 렌더가
+      한 번 더 필요해 자동 진행이 멈춰 보인다(상한 4회).
     """
     def submit_run(batch: dict) -> str:
         total = len(plan.get("batches") or [])
@@ -789,24 +912,61 @@ def advance_plan(store, plan: dict) -> dict:
             store, Job.from_dict(batch_plan.job_for(plan, batch)),
             title=f"{plan.get('title')} — 배치 {batch['no']}/{total}",
             target_agent=plan.get("device") or "",
-            label=f"배치 {batch['no']}/{total}")
+            label=f"배치 {batch['no']}/{total}",
+            client_key=plan_client_key(plan, batch, "run"))
         if not res.ok:
             # ★확인 불가도 여기서 멈춘다 — 계획을 진행시키면 다음 그리기에서
             #   같은 배치를 또 넣게 된다(중복 발행). 사람이 확인한 뒤 잇는다.
             raise RuntimeError(res.message or "등록 결과를 알 수 없습니다")
         return res.job_id
 
-    try:
-        plan, changed = batch_plan.advance(
-            plan, job_status=lambda jid: _job_status(store, jid),
-            submit_run=submit_run)
-    except Exception as exc:                                   # noqa: BLE001
-        # ★등록에 실패했거나 확인되지 않았으면 계획 상태를 **바꾸지 않는다**
-        #   (save 하지 않는다) — "넣은 줄 알았는데 안 들어간" 상태와, 반대로
-        #   "안 넣은 줄 알고 또 넣는" 상태를 모두 막기 위해서다.
-        st.error(f"다음 배치를 큐에 넣지 못했습니다.{chr(10)}{chr(10)}{exc}")
-        return plan
-    return batch_plan.save(plan) if changed else plan
+    def submit_check(batch: dict) -> str:
+        """자동 진행용 **세션 확인** 작업(`--check`). 기존 명령·기존 Agent 그대로."""
+        if brand is None or account is None:
+            raise RuntimeError("브랜드·계정을 확인하지 못했습니다")
+        res = submit_session_job(
+            store, brand, account, "--check", plan.get("device") or "",
+            ref_tab=getattr(account, "ref_tab", "") or "",
+            client_key=plan_client_key(plan, batch, "chk"))
+        if not res.ok:
+            raise RuntimeError(res.message or "등록 결과를 알 수 없습니다")
+        return res.job_id
+
+    def job_status(jid: str):
+        status, rec = _job_status(store, jid)
+        #  ★세션 확인 작업은 `done` 만으로 통과시키지 않는다.
+        cur = batch_plan.current(plan) or {}
+        if status == queue_store.DONE and jid and jid == (cur.get("login_job") or ""):
+            ok, why = plan_session_ok(store, rec)
+            if not ok:
+                return queue_store.FAILED, dict(
+                    rec, error=f"세션 확인이 되지 않았습니다 — {why}")
+        return status, rec
+
+    for _ in range(4):
+        before = int(plan.get("rev") or 0)
+        try:
+            plan, changed = batch_plan.advance(
+                plan, job_status=job_status, submit_run=submit_run,
+                submit_check=submit_check,
+                done_rows=lambda jid: published_rows_of(store, jid))
+        except Exception as exc:                               # noqa: BLE001
+            # ★등록에 실패했거나 확인되지 않았으면 계획 상태를 **바꾸지 않는다**
+            #   (save 하지 않는다) — "넣은 줄 알았는데 안 들어간" 상태와, 반대로
+            #   "안 넣은 줄 알고 또 넣는" 상태를 모두 막기 위해서다.
+            st.error(f"다음 배치를 큐에 넣지 못했습니다.{chr(10)}{chr(10)}{exc}")
+            return plan
+        if not changed:
+            break
+        try:
+            plan = batch_plan.save_checked(plan, expect_rev=before)
+        except batch_plan.PlanConflict as exc:
+            #  ★다른 탭이 먼저 진행시켰다 — 내 판단으로 덮어쓰지 않고 그쪽을 따른다.
+            #    제출은 결정적 키로 막혀 있어 작업이 두 번 들어가지 않는다.
+            st.info(f"다른 화면이 이 계획을 먼저 진행시켰습니다 — 그 상태를 "
+                    f"따릅니다.{chr(10)}{chr(10)}{exc}")
+            return batch_plan.get(plan.get("id") or "") or plan
+    return plan
 
 
 def start_batch_login(store, plan: dict, brand, account,
@@ -1289,6 +1449,82 @@ def watch_login_wanted() -> bool:
     """
     try:
         want = st.session_state.get(WATCH_WANT_KEY)
+    except Exception:                                          # noqa: BLE001
+        return False
+    seq = render_seq()
+    return bool(seq) and want == seq
+
+
+# ══════════════════════════════════════════════════════════════════
+#  계획 자동 진행 — 갱신 예산 (2026-11-27)
+#    ★왜 필요한가 — 자동 연속 실행은 '배치가 끝나고 다음 배치가 올라가기까지' 의
+#      빈 구간에도 화면이 다시 그려져야 이어진다. 그 갱신을 `_auto_refresh` 로
+#      걸면 **예산이 없어서** 조건이 안 풀릴 때 영원히 2초마다 그려진다
+#      (2026-11-04 무한 로딩과 같은 구조). 그래서 `watch_login` 과 똑같이
+#      ticks · 무변화 경과 · 하드 상한을 **독립**으로 두고 끝나게 만든다.
+#    ★작업·큐를 건드리지 않는다. 예산 소진은 '화면 자동 갱신을 멈춘다' 는 뜻일
+#      뿐이고, 돌고 있는 배치는 그대로 끝까지 간다.
+# ══════════════════════════════════════════════════════════════════
+WATCH_PLAN_KEY = "_watch_plan"              # 계획 경로가 이 렌더에 갱신을 요청했나
+WATCH_PLAN_BUDGET_KEY = "_watch_plan_budget"
+WATCH_PLAN_TICKS = 450                      # 그물(운영 주기 2초 → 시간이 먼저 걸린다)
+WATCH_PLAN_STALE_SEC = 900.0                # 무변화 15분이면 멈춘다
+WATCH_PLAN_HARD_SEC = 21600.0               # 하드 상한 6시간(총 200건 상한 대비)
+
+
+def plan_signal(plan: dict) -> tuple:
+    """진행 신호 — 계획의 **실제 변화**만 본다(시간이 흐르는 것은 신호가 아니다)."""
+    cur = batch_plan.current(plan) or {}
+    return (plan.get("status"), int(plan.get("index") or 0), cur.get("status"),
+            int(cur.get("published") or 0), cur.get("run_job") or "",
+            cur.get("login_job") or "", int(plan.get("rev") or 0))
+
+
+def watch_plan(plan: dict) -> tuple[bool, str]:
+    """`(갱신을 계속할까, 멈춘 이유)`. 자동 모드로 열려 있는 계획에만 적용된다."""
+    pid = str((plan or {}).get("id") or "")
+    if not pid or not plan.get("auto") or not batch_plan.is_open(plan):
+        return False, ""
+    now = time.monotonic()
+    sig = plan_signal(plan)
+
+    box = st.session_state.get(WATCH_PLAN_BUDGET_KEY)
+    if not isinstance(box, dict) or box.get("plan") != pid:
+        box = {"plan": pid, "sig": sig, "ticks": 0, "since": now,
+               "hard_since": now, "stopped": ""}
+    elif box.get("sig") != sig:
+        #  ★진행 신호 — ticks·무변화 경과만 리셋(하드 상한은 그대로)
+        box.update(sig=sig, ticks=0, since=now, stopped="")
+    st.session_state[WATCH_PLAN_BUDGET_KEY] = box
+
+    if box.get("stopped"):
+        return False, str(box["stopped"])
+
+    why = ""
+    if int(box.get("ticks") or 0) >= WATCH_PLAN_TICKS:
+        why = f"자동 확인을 {WATCH_PLAN_TICKS}번 했는데 진행 변화가 없었습니다"
+    elif now - float(box.get("since") or now) >= WATCH_PLAN_STALE_SEC:
+        why = f"{WATCH_PLAN_STALE_SEC / 60:.0f}분 동안 진행 변화가 없었습니다"
+    elif now - float(box.get("hard_since") or now) >= WATCH_PLAN_HARD_SEC:
+        why = f"자동 진행을 {WATCH_PLAN_HARD_SEC / 3600:.0f}시간 동안 이어 왔습니다"
+    if why:
+        box["stopped"] = why
+        return False, why
+
+    box["ticks"] = int(box.get("ticks") or 0) + 1
+    return True, ""
+
+
+def watch_plan_reset() -> None:
+    """[자동 진행 상태 다시 확인] — 예산과 하드 상한을 새로 시작한다(큐 미변경)."""
+    st.session_state.pop(WATCH_PLAN_BUDGET_KEY, None)
+    st.session_state[WATCH_PLAN_KEY] = 0
+
+
+def watch_plan_wanted() -> bool:
+    """계획 경로가 **이 렌더에서** 갱신을 요청했는가(지난 렌더 요청은 무효)."""
+    try:
+        want = st.session_state.get(WATCH_PLAN_KEY)
     except Exception:                                          # noqa: BLE001
         return False
     seq = render_seq()
@@ -1984,7 +2220,8 @@ def render_active_banner(store_obj, rows, err: str, device_id: str) -> None:
 
 
 def submit_guarded(store_obj, job, *, kind: str = "run", title: str = "",
-                   target_agent: str = "", label: str = "작업"):
+                   target_agent: str = "", label: str = "작업",
+                   client_key: str = ""):
     """`queue_store.submit_checked` + 결과를 **화면에 그려 준다** → `SubmitResult`.
 
     판단은 큐 계층이 하고(테스트가 브라우저 없이 그걸 검증한다), 여기서는
@@ -2008,9 +2245,11 @@ def submit_guarded(store_obj, job, *, kind: str = "run", title: str = "",
             st.error(why)
             return queue_store.SubmitResult(queue_store.SUBMIT_FAILED, message=why)
 
+    #  ★`client_key` 를 주면 큐가 **넣기 전에 먼저 조회**한다(중복 등록 방지).
+    #    주지 않으면 예전과 똑같이 매번 새 키로 넣는다.
     res = queue_store.submit_checked(
         store_obj, job, kind=kind, title=title, target_agent=target_agent,
-        label=label)
+        label=label, client_key=client_key)
     body = (res.message or "").replace(chr(10), chr(10) + chr(10))
     if res.status == queue_store.SUBMIT_FAILED:
         st.error(body + f"{chr(10)}{chr(10)}왼쪽 **연결 상태** 에서 "
@@ -2604,6 +2843,23 @@ with left:
             st.caption("아래 두 버튼 중 하나를 누르면 글쓰기가 시작됩니다. "
                        "**[Dry-run]** 은 글을 올리지 않습니다.")
 
+        #  ★배치 진행 방식 — **수동이 기본값**이다(기존 동작을 바꾸지 않는다).
+        #    자동은 "배치 종료 → 세션 확인 → 다음 배치" 를 사람 조작 없이 잇는다.
+        #    세션 만료·계정 불일치·인증 요구·공통 오류면 그 자리에서 멈춘다.
+        plan_mode = st.radio(
+            "배치 진행 방식", ("수동 — 10건마다 직접 확인",
+                         "자동 연속 — 세션 확인 후 이어서"),
+            index=0, horizontal=True, key=f"plan_mode_{flow}",
+            help="자동 연속은 배치가 정상 종료되고 세션 확인(창 안 뜸)이 "
+                 "통과할 때만 다음 10건을 이어서 실행합니다. 세션 만료·계정 "
+                 "불일치·인증 요구·발행 공통 오류면 즉시 멈추고 수동으로 "
+                 "넘어갑니다. 10개 단위 배치와 발행 간 대기시간은 그대로입니다")
+        plan_auto = str(plan_mode).startswith("자동")
+        if plan_auto:
+            st.caption("· 자동 연속 — 이 화면을 **열어 둔 동안** 이어집니다"
+                       "(화면을 닫으면 돌고 있는 배치는 끝까지 발행하고 다음 "
+                       "배치는 대기합니다).")
+
         b1, b2 = st.columns(2)
         if b1.button("Dry-run (발행 없음)", use_container_width=True,
                      disabled=bool(problems) or not agent_ready or bool(busy),
@@ -2634,7 +2890,8 @@ with left:
                     job.to_dict(), int(count), title=title, brand=brand.id,
                     account=account.id if account else "", flow=flow,
                     mode=prod_mode,
-                    device=device["device_id"] if device else "")
+                    device=device["device_id"] if device else "",
+                    auto=plan_auto)
                 st.session_state["plan_id"] = plan["id"]
                 st.session_state.pop("job_id", None)
                 st.rerun()
@@ -2671,7 +2928,7 @@ with left:
             if plan:
                 st.session_state["plan_id"] = plan["id"]
         if plan:
-            plan = advance_plan(store, plan)
+            plan = advance_plan(store, plan, brand, account)
             cur = batch_plan.current(plan)
             sizes = plan.get("sizes") or []
             done_n = batch_plan.done_count(plan)
@@ -2702,6 +2959,20 @@ with left:
             if res["items"]:
                 st.caption(f"총 {plan.get('total')}건 / 성공 {res['ok']} / "
                            f"실패 {res['fail']}")
+                #  ★발행 완료와 시트 기록 완료는 **다른 사실**이다 — 따로 보여 준다.
+                st.caption(f"· 발행 완료 {res['ok']}건 · 시트 기록 확인 "
+                           f"{res.get('sheet_recorded', 0)}건"
+                           + (f" · ⚠ 기록 미확인 {res['unrecorded']}건"
+                              if res.get("unrecorded") else ""))
+                if res.get("sheet_fail_rows"):
+                    st.warning("시트 기록에 실패한 행이 있습니다 — "
+                               f"{', '.join(res['sheet_fail_rows'][:20])}"
+                               f"{chr(10)}{chr(10)}**발행은 끝났습니다.** 다시 "
+                               f"발행하지 마시고 그 행을 직접 확인해 주세요.")
+                elif res.get("unrecorded"):
+                    st.warning(f"발행은 됐지만 시트 기록이 확인되지 않은 건이 "
+                               f"{res['unrecorded']}건 있습니다 — **다시 발행하지 "
+                               f"마시고** 아래 [발행 URL] 과 시트를 맞춰 보세요.")
                 with st.expander(f"건별 결과 ({len(res['items'])}건)",
                                  expanded=bool(res["fail"])):
                     st.markdown("  \n".join(
@@ -2734,9 +3005,15 @@ with left:
                         help="실패한 시트 행만 다시 큐에 넣습니다. "
                              "이미 성공한 건은 절대 다시 실행하지 않습니다"):
                     retry_job = dict(plan.get("job") or {})
+                    rows_arg: list = []
                     if plan.get("flow") == "production":
-                        # ★행 번호를 콕 집어 넘긴다(--rows) — 성공한 행은 포함되지 않는다
-                        retry_job["rows"] = ",".join(res["failed_rows"])
+                        # ★행 번호를 콕 집어 넘긴다(--rows) — 성공한 행은 포함되지 않는다.
+                        #   ★배치마다 **자기 행만** 받는다(2026-11-27). 예전에는 같은
+                        #     목록이 모든 배치에 복사돼, 11건 이상이면 2번째 배치가
+                        #     같은 행을 다시 처리했다.
+                        rows_arg = [int(r) for r in res["failed_rows"]
+                                    if str(r).strip().isdigit()]
+                        retry_job.pop("rows", None)
                         retry_job["start"] = 1
                     new_plan = batch_plan.create(
                         retry_job, res["fail"],
@@ -2744,7 +3021,8 @@ with left:
                         brand=plan.get("brand", ""), account=plan.get("account", ""),
                         flow=plan.get("flow", "review"),
                         mode=plan.get("mode", "convert"),
-                        device=plan.get("device", ""))
+                        device=plan.get("device", ""),
+                        auto=bool(plan.get("auto")), rows=rows_arg)
                     st.session_state["plan_id"] = new_plan["id"]
                     st.rerun()
                 if cc[1].button("배치 진행 닫기", use_container_width=True):
@@ -2764,7 +3042,11 @@ with left:
                 rc = st.columns(2)
                 if rc[0].button("재로그인하고 이어서 실행", type="primary",
                                 use_container_width=True):
-                    batch_plan.prepare_retry(plan)      # 발행된 만큼 건너뛴다
+                    #  ★개수가 아니라 **실제로 발행을 끝낸 행 번호**로 건너뛴다.
+                    batch_plan.prepare_retry(
+                        plan,
+                        done_rows=published_rows_of(store,
+                                                    cur.get("run_job") or ""))
                     acc = accounts.ensure_for_tab(ref_tab, brand, create=True)
                     start_batch_login(store, plan, brand, acc,
                                       device["device_id"] if device else "")
@@ -2774,9 +3056,24 @@ with left:
                     st.session_state.pop("plan_id", None)
                     st.rerun()
             elif cur and cur.get("status") == batch_plan.LOGIN_WAIT:
-                st.warning(f"⏸ 다음 배치 로그인 필요 — 배치 {cur['no']}"
-                           f"({cur['size']}건)를 시작하려면 네이버에 다시 "
-                           f"로그인해 주세요.")
+                #  ★자동 모드에서 멈췄다면 **왜 멈췄는지**를 먼저 말한다.
+                #    수동 버튼은 어느 경우에도 그대로 남겨 둔다.
+                if plan.get("auto") and cur.get("error"):
+                    st.error(f"⛔ 자동 진행을 멈췄습니다 — 배치 {cur['no']}"
+                             f"({cur['size']}건)."
+                             f"{chr(10)}{chr(10)}{cur.get('error')}"
+                             f"{chr(10)}{chr(10)}아래 버튼으로 **직접 로그인**하면 "
+                             f"이어서 실행합니다(그 뒤 배치는 다시 자동으로 "
+                             f"갑니다).")
+                elif plan.get("auto"):
+                    st.info(f"⏳ 배치 {cur['no']}({cur['size']}건) — 세션을 "
+                            f"확인하고 자동으로 이어서 실행합니다."
+                            f"{chr(10)}기다리지 않고 지금 직접 로그인하셔도 "
+                            f"됩니다.")
+                else:
+                    st.warning(f"⏸ 다음 배치 로그인 필요 — 배치 {cur['no']}"
+                               f"({cur['size']}건)를 시작하려면 네이버에 다시 "
+                               f"로그인해 주세요.")
                 if st.button("로그인하고 이어서 실행", type="primary",
                              use_container_width=True):
                     acc = accounts.ensure_for_tab(ref_tab, brand, create=True)
@@ -2788,6 +3085,29 @@ with left:
                         "자동으로 이어서 실행됩니다.")
             elif cur and cur.get("status") == batch_plan.RUNNING:
                 st.info(f"▶ 배치 {cur['no']} 실행 중 — {cur['size']}건")
+
+            #  ★자동 진행 중에는 이 화면이 스스로 다시 그려져야 다음 배치가 이어진다.
+            #    예산이 남아 있을 때만 요청한다(무한 새로고침 방지 — `_auto_refresh`
+            #    경로는 건드리지 않는다).
+            if plan.get("auto") and batch_plan.is_open(plan):
+                _pkeep, _pwhy = watch_plan(plan)
+                st.session_state[WATCH_PLAN_KEY] = render_seq() if _pkeep else 0
+                if not _pkeep and _pwhy:
+                    st.warning(
+                        f"**자동 진행 확인을 멈췄습니다** — {_pwhy}."
+                        f"{chr(10)}{chr(10)}★**작업은 취소되지 않았습니다**"
+                        f"(큐와 작업 상태를 바꾸지 않았습니다). 아래 버튼을 "
+                        f"누르면 다시 확인합니다.")
+                    if st.button("자동 진행 상태 다시 확인",
+                                 key="_watch_plan_recheck",
+                                 use_container_width=True,
+                                 help="계획 진행 상태를 지금 다시 읽고 자동 확인을 "
+                                      "처음부터 다시 시작합니다(작업은 건드리지 "
+                                      "않습니다)"):
+                        watch_plan_reset()
+                        st.rerun()
+            else:
+                st.session_state[WATCH_PLAN_KEY] = 0
 
             if batch_plan.is_open(plan) and st.button("배치 전체 중단",
                                                       use_container_width=True):
@@ -2910,6 +3230,8 @@ else:
 #       `_watch_login`(렌더번호) = 로그인 작업 감시가 요청(예산이 남을 때만)
 #     발행 쪽이 요청했으면 **무조건** 갱신한다 — 로그인 예산과 무관하다.
 #     그래서 발행이 도는 동안은 예전과 100% 같게 동작한다.
-if st.session_state.get("_auto_refresh") or watch_login_wanted():
+#       `_watch_plan`(렌더번호)   = 계획 자동 진행이 요청(예산이 남을 때만)
+if st.session_state.get("_auto_refresh") or watch_login_wanted() \
+        or watch_plan_wanted():
     time.sleep(2.0)
     st.rerun()

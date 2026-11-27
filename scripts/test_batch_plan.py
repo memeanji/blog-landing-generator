@@ -6,10 +6,18 @@ r"""배치 계획 시뮬레이션 — 25건이 10+10+5 로 **순차** 처리되�
 """
 from __future__ import annotations
 
+import os
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+#  ★격리(2026-11-27) — 예전에는 이 테스트가 **운영 `queue/plans` 에 계획을 만들고
+#    끝에서 그 폴더의 json 을 전부 지웠다.** 임시 폴더로 돌린다.
+os.environ.setdefault("BLOG_DATA_DIR",
+                      str(Path(tempfile.mkdtemp(prefix="blog_batchplan_"))))
+os.environ.setdefault("BLOG_ACCOUNTS_REMOTE", "0")
+os.environ.setdefault("BLOG_QUEUE_BACKEND", "local")
 sys.path.insert(0, str(ROOT))
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
@@ -287,7 +295,9 @@ check("실패 목록에 순번·행·단계·사유가 담긴다",
 check("재실행 대상은 실패한 행 번호뿐", res2["failed_rows"] == ["812"],
       str(res2["failed_rows"]))
 
-# 테스트가 만든 계획 파일 정리
+# 테스트가 만든 계획 파일 정리 (★임시 폴더 안인지 먼저 확인한다)
+assert str(bp.PLANS_DIR).startswith(os.environ["BLOG_DATA_DIR"]), \
+    "계획 폴더가 운영 폴더를 가리킨다 — 지우지 않고 중단"
 for f in bp.PLANS_DIR.glob("*.json"):
     try:
         f.unlink()
