@@ -135,7 +135,10 @@ head("3. 1.2.5 의 blog_id 검증·계정 선택 유지")
 keep = ["blog_id 가 등록돼 있지 않아", "세션 폴더 이름으로 계정을 추측하지 않습니다",
         "find_by_identity", "find_by_tab", "accounts_list", "accounts_cache.json",
         "set_blog_id", "resolve_for", "claim_job", "finish_job", "agent_heartbeat",
-        "BATCH_SIZE"]
+        "BATCH_SIZE",
+        #  ★2026-12-01 단일 작업 — 전체 건수를 한 작업으로 보내므로 설치본에
+        #    이 세 가지가 반드시 있어야 한다(없으면 1.3.3 으로는 못 돈다).
+        "--rows", "--count", "published"]
 f = scan(NEW_EXE, keep)
 labels = {
     "blog_id 가 등록돼 있지 않아": "등록 blog_id 없으면 발행 중단(9월 안전장치)",
@@ -147,7 +150,10 @@ labels = {
     "set_blog_id": "첫 확인 blog_id 기록",
     "resolve_for": "계정 해석 공용 경로",
     "claim_job": "큐 claim", "finish_job": "큐 finish",
-    "agent_heartbeat": "하트비트", "BATCH_SIZE": "10건 배치",
+    "agent_heartbeat": "하트비트",
+    "BATCH_SIZE": "batch_plan 보존(미사용 · 1.3.3 호환)",
+    "--rows": "행 지정 재실행(미발행만)", "--count": "건수 전달(단일 작업)",
+    "published": "발행 완료 이벤트(진행률 근거)",
 }
 for k, label in labels.items():
     check(label, f[k])

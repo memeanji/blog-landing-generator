@@ -257,7 +257,7 @@ check("--rows 가 전달된다",
 
 # plan_results — 같은 행이 재실행돼 성공하면 실패 목록에서 빠진다
 src = (ROOT / "streamlit_app.py").read_text(encoding="utf-8")
-block = src[src.index("def plan_results"):src.index("def advance_plan")]
+block = src[src.index("def collect_results"):src.index("def plan_client_key")]
 ns: dict = {}
 exec(compile(block, "plan_results", "exec"), ns)
 

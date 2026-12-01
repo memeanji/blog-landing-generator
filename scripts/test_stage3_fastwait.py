@@ -202,8 +202,11 @@ check("본문 포커스 뒤 0.6초(선택 상태 안정)는 그대로",
       "await src.page.wait_for_timeout(600)" in e)
 check("이미지 로딩 확인은 그대로(IMG_WAIT_MS)", "IMG_WAIT_MS" in prod)
 check("발행 전 랜덤 대기는 그대로(--delay-min/max)", "args.delay_min" in prod)
-check("10건 배치 구조는 그대로", "BATCH_SIZE = 10" in
+#  ★2026-12-01 — 10건 분할은 화면에서 제거됐다. 모듈은 설치본 호환을 위해 남는다.
+check("배치 모듈 보존(설치본 호환 · 화면 미사용)", "BATCH_SIZE = 10" in
       (ROOT / "v2" / "batch_plan.py").read_text(encoding="utf-8"))
+check("발행 묶음(탭 5~6개)은 배치 분할과 별개로 그대로다",
+      "args.batch if args.batch" in prod)
 check("발행 완료 검증·시트 기록은 그대로",
       "await post.publish()" in prod and "mark_row_done" in prod)
 

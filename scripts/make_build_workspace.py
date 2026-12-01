@@ -127,7 +127,12 @@ def main() -> int:
         ("v2/accounts.py", "accounts_cache.json", "계정 목록 캐시 폴백"),
         ("v2/config.py", "gauth", "서버 발급 토큰 인증 경로"),
         ("v2/supabase_store.py", "accounts_list", "accounts_list RPC"),
-        ("v2/batch_plan.py", "BATCH_SIZE = 10", "10건 배치"),
+        #  ★2026-12-01 — 화면은 단일 작업으로 바뀌었다. 모듈은 호환용 보존.
+        ("v2/batch_plan.py", "BATCH_SIZE = 10",
+         "batch_plan 보존(미사용 · 호환)"),
+        ("v2/job.py", "--rows", "행 지정 재실행(미발행만)"),
+        ("v2/run_production.py", 'log.event("published"',
+         "발행 완료 이벤트(진행률 근거)"),
     ]
     for rel, needle, label in checks:
         t = (WS / rel).read_text(encoding="utf-8", errors="replace")

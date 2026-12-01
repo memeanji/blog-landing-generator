@@ -1,0 +1,441 @@
+r"""단일 Job 전환 검증 — 10건 배치 분할 제거 (2026-12-01)
+
+    .\.venv\Scripts\python.exe scripts\test_single_job.py
+
+★격리 — 브라우저·네이버·구글 시트·운영 큐·운영 Supabase·운영 세션을 **전혀**
+  건드리지 않는다. `BLOG_DATA_DIR` 을 임시 폴더로 돌리고, 큐는 임시 폴더에
+  만든 `LocalStore` 만 쓴다. 실제 발행은 **0건**이다.
+★화면 코드는 실행하지 않고 `streamlit_app.py` 에서 함수만 꺼내 쓴다
+  (`scripts/test_auto_batch.py` 와 같은 방식).
+
+★이 파일이 옛 `BATCH_SIZE = 10` 검사(배치 구조 보존)를 **대체**한다.
+  옛 검사는 "10건씩 나눈다" 를 지키게 했지만, 이제 지켜야 할 것은
+  "나누지 않고 한 작업으로 보낸다" 다.
+
+검증 항목
+  ① 화면에서 배치 분할·수동/자동 선택이 사라졌다 · 200건 상한은 남았다
+  ② 1/10/23/50/100/200건이 **작업 하나**로 만들어지고 `--count N` 이 그대로 간다
+  ③ 중복 Job 방지 — 더블클릭·새로고침은 1건, [작업 닫기] 뒤에는 새 작업
+  ④ 진행률 = `published` 이벤트 수 / 총 건수
+  ⑤ 상태 구분 — 발행 완료 · 실패 · 미시도 · **발행 여부 불확실**
+  ⑥ 미발행 재실행 — 실패+미시도만 `--rows` 로, 발행 확정·불확실은 제외
+  ⑦ 재실행 멱등성 키 — 같은 작업·같은 행이면 늘 같은 값(중복 재실행 방지)
+  ⑧ 재접속 복구 — 이 PC 의 **열려 있는 발행 작업**만 되찾는다
+  ⑨ 발행 성공 ↔ 시트 기록 실패를 따로 센다(재발행 금지 안내용)
+  ⑩ 재실행 이전 작업까지 묶어 집계한다(이미 발행한 건이 사라지지 않는다)
+  ⑪ Agent 1.3.3 호환 — 새 CLI 플래그를 만들지 않았다
+  ⑫ 검수용(review) 흐름 회귀 — 건수 경로가 그대로다
+"""
+from __future__ import annotations
+
+import ast
+import io
+import os
+import re as _re
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+#  ★운영 데이터와 완전히 분리한다(큐·세션·계획 모두 임시 폴더).
+os.environ.setdefault("BLOG_DATA_DIR",
+                      str(Path(tempfile.mkdtemp(prefix="blog_singlejob_"))))
+os.environ.setdefault("BLOG_ACCOUNTS_REMOTE", "0")
+os.environ.setdefault("BLOG_QUEUE_BACKEND", "local")
+sys.path.insert(0, str(ROOT))
+sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8",
+                              errors="replace")
+
+from v2 import queue_store                                     # noqa: E402
+from v2.job import Job                                         # noqa: E402
+
+OK, NG = "  [o]", "  [x]"
+fails: list = []
+
+
+def check(name: str, cond: bool, extra: str = "") -> None:
+    print((OK if cond else NG) + f" {name}" + (f" - {extra}" if extra else ""))
+    if not cond:
+        fails.append(name)
+
+
+def head(t: str) -> None:
+    print("\n" + "=" * 76)
+    print(f" {t}")
+    print("=" * 76)
+
+
+print(f"[격리] BLOG_DATA_DIR = {os.environ['BLOG_DATA_DIR']}")
+
+
+# ── 가짜 streamlit ────────────────────────────────────────────────
+class FakeSt:
+    def __init__(self) -> None:
+        self.session_state: dict = {}
+
+
+ST = FakeSt()
+
+
+# ── 가짜 큐(조회 전용) ────────────────────────────────────────────
+class FakeStore:
+    def __init__(self) -> None:
+        self.jobs: dict = {}
+        self.events: dict = {}
+        self.logs: dict = {}
+
+    def get(self, jid):
+        return self.jobs.get(jid)
+
+    def read_events(self, jid):
+        return list(self.events.get(jid) or []), ""
+
+    def read_log(self, jid):
+        return self.logs.get(jid, ""), ""
+
+    def list_jobs(self, limit: int = 30):
+        return list(self.jobs.values())[:limit]
+
+
+# ── 화면 코드에서 함수만 꺼낸다(앱을 실행하지 않는다) ──────────────
+APP = (ROOT / "streamlit_app.py").read_text(encoding="utf-8")
+TREE = ast.parse(APP)
+NS: dict = {"st": ST, "queue_store": queue_store, "Job": Job, "re": _re,
+            "chr": chr}
+WANT = ("collect_results", "published_rows_of", "job_results",
+        "job_target_rows", "job_row_state", "open_run_job",
+        "run_client_key", "retry_client_key", "bump_run_attempt")
+CONST = ("RUN_CHAIN_KEY", "RUN_ATTEMPT_KEY", "PUB_START_RE", "PUB_DONE_RE",
+         "RUNNING_STATES")
+for _n in TREE.body:
+    take = (isinstance(_n, ast.FunctionDef) and _n.name in WANT)
+    if isinstance(_n, ast.Assign):
+        take = any(isinstance(t, ast.Name) and t.id in CONST
+                   for t in _n.targets)
+    if take:
+        exec(compile(ast.Module([_n], []), "streamlit_app.py", "exec"), NS)
+missing = [w for w in WANT + CONST if w not in NS]
+check("화면에서 단일 작업 함수·상수를 꺼냈다", not missing, str(missing))
+
+collect_results = NS["collect_results"]
+job_results = NS["job_results"]
+job_target_rows = NS["job_target_rows"]
+job_row_state = NS["job_row_state"]
+open_run_job = NS["open_run_job"]
+run_client_key = NS["run_client_key"]
+retry_client_key = NS["retry_client_key"]
+bump_run_attempt = NS["bump_run_attempt"]
+RUN_ATTEMPT_KEY = NS["RUN_ATTEMPT_KEY"]
+
+
+class Brand:
+    id = "repurely"
+    title = "리퓨어리"
+
+
+class Account:
+    id = "acc1"
+    label = "행복하서연"
+    login_id = "rhksrhf6996"
+
+
+DEV = {"device_id": "dev-A"}
+
+
+def mkjob(count: int = 10, flow: str = "production", mode: str = "create",
+          rows: str = "") -> Job:
+    j = Job(flow=flow, brand="repurely", account="acc1", media="메타",
+            deficiency="팔자 / 머니", kind="실전용", count=count,
+            publish=True, events=True)
+    if flow == "production":
+        j.date = "1201"
+        j.mode = mode
+        j.content_from = "ref"
+        j.on_error = "skip"
+        j.rows = rows
+    return j
+
+
+def pub_events(rows) -> list:
+    return [{"event": "published", "no": i + 1, "row": r, "seq": str(i + 1),
+             "url": f"https://blog.naver.com/x/{r}"}
+            for i, r in enumerate(rows)]
+
+
+# ══════════════════════════════════════════════════════════════════
+head("① 화면 구조 — 배치 분할·수동/자동 선택 제거 · 200건 상한 유지")
+# ══════════════════════════════════════════════════════════════════
+check("'배치 진행 방식' 라디오가 없다", "배치 진행 방식" not in APP)
+check("자동/수동 선택 변수(plan_auto)가 없다", "plan_auto" not in APP)
+check("새 배치 계획을 만들지 않는다(batch_plan.create 호출 없음)",
+      "batch_plan.create(" not in APP)
+check("실전 실행이 단일 제출 경로를 쓴다(run_client_key)",
+      "client_key=run_client_key(" in APP)
+check("10건으로 나눈다는 안내 문구가 없다",
+      "개씩 순차로" not in APP and "batch_plan.BATCH_SIZE}" not in APP)
+check("최대 200건 상한은 그대로다", "max_value=200" in APP)
+check("한 작업으로 이어서 발행한다고 안내한다",
+      "한 작업으로 이어서" in APP)
+check("화면을 닫아도 계속된다고 안내한다",
+      "발행은 계속됩니다" in APP)
+#  ★옛 계획이 열려 있으면 **보이게** 둔다(조용히 사라지면 추적이 끊긴다)
+check("전환 전에 열려 있던 옛 계획을 수습하는 경로가 있다",
+      "옛 배치 계획 닫기" in APP)
+check("Dry-run 작업은 재실행 대상이 비어 있다(실수 발행 차단)",
+      'left_rows = [] if is_dry else' in APP)
+check("Dry-run 판정은 작업에 실린 dry_run·publish 로 한다",
+      'bool((rec.get("job") or {}).get("dry_run"))' in APP)
+check("Dry-run 은 미발행으로 세지 않는다", 'Dry-run 종료' in APP)
+check("진행률을 발행 완료 건수로 센다",
+      'pub_n = len(list(rec.get("published") or []))' in APP)
+
+# ══════════════════════════════════════════════════════════════════
+head("② 1/10/23/50/100/200건 — 작업 하나 · --count N 그대로")
+# ══════════════════════════════════════════════════════════════════
+for n in (1, 10, 23, 50, 100, 200):
+    argv = mkjob(n).to_argv()
+    has = "--count" in argv and argv[argv.index("--count") + 1] == str(n)
+    check(f"{n:>3}건 — --count {n} 하나로 전달", has and argv.count("--count") == 1,
+          " ".join(argv[-6:]))
+    check(f"{n:>3}건 — 행 목록(--rows)은 붙지 않는다", "--rows" not in argv)
+
+tmpq = Path(tempfile.mkdtemp(prefix="blog_singlejob_q_"))
+local = queue_store.LocalStore(root=tmpq)
+for n in (23, 200):
+    ST.session_state.clear()
+    key = run_client_key("production", Brand(), Account(), DEV, "create",
+                         "1201", f"g_i_b_o_l_{n}", n)
+    r = queue_store.submit_checked(local, mkjob(n), label="실전 실행 작업",
+                                   client_key=key)
+    rec = local.get(r.job_id)
+    check(f"{n:>3}건 — 큐에 작업 **1건**으로 들어간다", r.ok and rec is not None)
+    check(f"{n:>3}건 — 작업에 실린 건수가 {n}", int((rec or {}).get("job", {})
+                                             .get("count") or 0) == n,
+          str((rec or {}).get("job", {}).get("count")))
+
+# ══════════════════════════════════════════════════════════════════
+head("③ 중복 Job 방지 — 더블클릭 · 새로고침 · [작업 닫기]")
+# ══════════════════════════════════════════════════════════════════
+tmpq2 = Path(tempfile.mkdtemp(prefix="blog_singlejob_dup_"))
+local2 = queue_store.LocalStore(root=tmpq2)
+ST.session_state.clear()
+
+
+def keynow(date: str = "1201", count: int = 23) -> str:
+    return run_client_key("production", Brand(), Account(), DEV, "create",
+                          date, "g_i_b_o_l_1201", count)
+
+
+k1 = keynow()
+k2 = keynow()
+check("같은 화면 상태면 멱등성 키가 같다(더블클릭·새로고침)", k1 == k2, k1[:40])
+a = queue_store.submit_checked(local2, mkjob(23), label="실전", client_key=k1)
+b = queue_store.submit_checked(local2, mkjob(23), label="실전", client_key=k2)
+pend = lambda: len(list((tmpq2 / "pending").glob("*.json")))  # noqa: E731
+check("두 번 눌려도 작업은 1건", pend() == 1, str(pend()))
+check("두 번째는 기존 작업을 돌려준다", a.job_id == b.job_id,
+      f"{a.job_id}/{b.job_id}")
+check("날짜가 바뀌면 다른 작업이다", keynow(date="1202") != k1)
+check("건수가 바뀌면 다른 작업이다", keynow(count=24) != k1)
+bump_run_attempt()
+k3 = keynow()
+check("[작업 닫기] 뒤에는 새 키가 된다(의도한 재실행)", k3 != k1)
+queue_store.submit_checked(local2, mkjob(23), label="실전", client_key=k3)
+check("그때는 새 작업이 생긴다", pend() == 2, str(pend()))
+check("시도 번호는 화면 상태에만 남는다(큐 미변경)",
+      int(ST.session_state.get(RUN_ATTEMPT_KEY) or 0) == 1)
+
+# ══════════════════════════════════════════════════════════════════
+head("④ 진행률 — published 이벤트 기준")
+# ══════════════════════════════════════════════════════════════════
+S = FakeStore()
+S.jobs["J1"] = {"id": "J1", "kind": "run", "status": "running",
+                "total": 23, "made": 17, "published": ["u"] * 14,
+                "target_agent": "dev-A"}
+rec = S.get("J1")
+pub_n = len(list(rec.get("published") or []))
+total_n = int(rec.get("total") or 0)
+check("14/23건 = 60.9%", total_n == 23 and pub_n == 14
+      and f"{pub_n / total_n * 100:.1f}" == "60.9",
+      f"{pub_n}/{total_n} = {pub_n / total_n * 100:.1f}%")
+check("작성(made)이 아니라 발행(published)으로 센다", pub_n != int(rec["made"]))
+
+# ══════════════════════════════════════════════════════════════════
+head("⑤ 상태 구분 — 발행 완료 · 실패 · 미시도 · 발행 여부 불확실")
+# ══════════════════════════════════════════════════════════════════
+#  대상 10행(801~810) · 801~803 발행 · 804 행 단위 실패
+#  · 805 는 발행을 시작한 로그만 있고 published 이벤트가 없다 → **불확실**
+#  · 806~810 은 손대지 않았다 → 미시도
+S2 = FakeStore()
+S2.jobs["J2"] = {"id": "J2", "kind": "run", "status": "failed", "total": 10,
+                 "published": ["u"] * 3, "target_agent": "dev-A"}
+S2.events["J2"] = (
+    [{"event": "plan", "total": 10, "rows": list(range(801, 811))}]
+    + pub_events([801, 802, 803])
+    + [{"event": "post_failed", "no": 4, "row": 804, "seq": "4",
+        "stage": "post_build", "reason": "본문 복사 실패", "scope": "row",
+        "error": "RuntimeError: copy"}]
+)
+S2.logs["J2"] = "\n".join([
+    "10:00:01 ════ [1/10] 발행 — 11초 대기 후 ════",
+    "10:00:12 [1/10] 댓글 허용 OFF 확인 · 발행 완료: https://blog.naver.com/x/801",
+    "10:01:00 ════ [2/10] 발행 — 12초 대기 후 ════",
+    "10:01:12 [2/10] 댓글 허용 OFF 확인 · 발행 완료: https://blog.naver.com/x/802",
+    "10:02:00 ════ [3/10] 발행 — 10초 대기 후 ════",
+    "10:02:10 [3/10] 댓글 허용 OFF 확인 · 발행 완료: https://blog.naver.com/x/803",
+    "10:03:00 [4/10] ❌ 실패 — 이 글은 발행하지 않습니다.",
+    "10:04:00 ════ [5/10] 발행 — 20초 대기 후 ════",
+    "10:04:20 [5/10] 댓글 허용 OFF 확인 · 발행 완료: https://blog.naver.com/x/805",
+])
+res2 = job_results(S2, "J2")
+rs2 = job_row_state(S2, "J2", res2)
+check("대상 10행을 plan 이벤트에서 읽는다", rs2["target"] == list(range(801, 811)),
+      str(rs2["target"]))
+check("발행 확정 3건", rs2["published"] == [801, 802, 803], str(rs2["published"]))
+check("발행 여부 불확실 = 805 한 건", rs2["uncertain"] == [805],
+      str(rs2["uncertain"]))
+check("불확실한 행은 미발행으로 **확정하지 않는다**", 805 not in rs2["left"])
+check("미발행 = 실패 804 + 미시도 806~810", rs2["left"] == [804] + list(range(806, 811)),
+      str(rs2["left"]))
+check("실패가 확정된 804 는 불확실로 분류되지 않는다", 804 not in rs2["uncertain"])
+check("발행 확정 행은 미발행에 들어가지 않는다",
+      not ({801, 802, 803} & set(rs2["left"])))
+#  ★로그가 없으면(수집 실패) 불확실 판정이 과해지지 않는다
+S2b = FakeStore()
+S2b.jobs["J2b"] = dict(S2.jobs["J2"], id="J2b")
+S2b.events["J2b"] = S2.events["J2"]
+rs2b = job_row_state(S2b, "J2b", res2)
+check("로그를 못 읽어도 불확실 0건(추측하지 않는다)", rs2b["uncertain"] == [],
+      str(rs2b["uncertain"]))
+
+# ══════════════════════════════════════════════════════════════════
+head("⑥⑦ 미발행 재실행 — 실패+미시도만 · 멱등성 키")
+# ══════════════════════════════════════════════════════════════════
+left = [int(r) for r in rs2["left"]]
+retry = dict(dict(mkjob(10).to_dict()))
+retry["rows"] = ",".join(str(r) for r in left)
+retry["count"] = len(left)
+retry["start"] = 1
+argv = Job.from_dict(retry).to_argv()
+check("--rows 로 행을 콕 집어 넘긴다",
+      "--rows" in argv and argv[argv.index("--rows") + 1] == "804,806,807,808,809,810",
+      argv[argv.index("--rows") + 1] if "--rows" in argv else "(없음)")
+check("재실행 건수 = 미발행 건수(6건)",
+      "--count" in argv and argv[argv.index("--count") + 1] == "6")
+check("발행 확정 행(801~803)은 재실행 대상이 아니다",
+      not any(str(r) in argv[argv.index("--rows") + 1].split(",")
+              for r in (801, 802, 803)))
+check("불확실 행(805)은 재실행 대상이 아니다",
+      "805" not in argv[argv.index("--rows") + 1].split(","))
+rk1 = retry_client_key("J2", left)
+rk2 = retry_client_key("J2", list(reversed(left)))
+check("재실행 키는 행 순서와 무관하게 같다(중복 재실행 방지)", rk1 == rk2, rk1[:48])
+check("다른 작업의 재실행은 다른 키다", retry_client_key("J9", left) != rk1)
+tmpq3 = Path(tempfile.mkdtemp(prefix="blog_singlejob_retry_"))
+local3 = queue_store.LocalStore(root=tmpq3)
+q1 = queue_store.submit_checked(local3, Job.from_dict(retry), label="재실행",
+                                client_key=rk1)
+q2 = queue_store.submit_checked(local3, Job.from_dict(retry), label="재실행",
+                                client_key=rk2)
+check("같은 재실행을 두 번 눌러도 작업 1건",
+      len(list((tmpq3 / "pending").glob("*.json"))) == 1
+      and q1.job_id == q2.job_id)
+
+# ══════════════════════════════════════════════════════════════════
+head("⑧ 재접속 복구 — 이 PC 의 열려 있는 발행 작업만")
+# ══════════════════════════════════════════════════════════════════
+S3 = FakeStore()
+S3.jobs["done1"] = {"id": "done1", "kind": "run", "status": "done",
+                    "target_agent": "dev-A"}
+S3.jobs["sess1"] = {"id": "sess1", "kind": "session", "status": "running",
+                    "target_agent": "dev-A"}
+S3.jobs["other"] = {"id": "other", "kind": "run", "status": "running",
+                    "target_agent": "dev-B"}
+S3.jobs["mine"] = {"id": "mine", "kind": "run", "status": "running",
+                   "target_agent": "dev-A"}
+got = open_run_job(S3, DEV)
+check("열려 있는 내 발행 작업을 되찾는다", (got or {}).get("id") == "mine",
+      str((got or {}).get("id")))
+check("로그인·세션확인(session) 작업은 발행으로 오인하지 않는다",
+      (got or {}).get("kind") == "run")
+check("다른 PC 의 작업은 집지 않는다", (got or {}).get("target_agent") == "dev-A")
+S3.jobs.pop("mine")
+check("열린 작업이 없으면 아무것도 되찾지 않는다", open_run_job(S3, DEV) is None)
+S4 = FakeStore()
+
+
+class Boom(FakeStore):
+    def list_jobs(self, limit: int = 30):
+        raise RuntimeError("큐 조회 실패")
+
+
+check("큐 조회가 실패해도 화면이 죽지 않는다", open_run_job(Boom(), DEV) is None)
+check("주소(?job=)로도 되찾는다(새로고침)", "def sync_job_key" in APP
+      and 'st.query_params["job"]' in APP)
+
+# ══════════════════════════════════════════════════════════════════
+head("⑨⑩ 발행 ↔ 시트 기록 분리 · 재실행 이전 작업까지 집계")
+# ══════════════════════════════════════════════════════════════════
+S5 = FakeStore()
+S5.events["A"] = pub_events([901, 902, 903]) + [
+    {"event": "stage", "stage": "sheet_mark_done", "status": "ok", "row": 901},
+    {"event": "stage", "stage": "sheet_mark_done", "status": "ok", "row": 902},
+    {"event": "stage", "stage": "sheet_mark_done", "status": "failed",
+     "row": 903},
+]
+S5.events["B"] = pub_events([904])
+res5 = job_results(S5, "B", ["A"])
+check("발행 완료 4건(재실행 이전 작업 포함)", res5["ok"] == 4, str(res5["ok"]))
+check("시트 기록 확인 2건", res5["sheet_recorded"] == 2,
+      str(res5["sheet_recorded"]))
+check("시트 기록 실패 행이 보고된다(재발행 금지 안내용)",
+      res5["sheet_fail_rows"] == ["903"], str(res5["sheet_fail_rows"]))
+check("기록 미확인 2건(발행은 성공)", res5["unrecorded"] == 2,
+      str(res5["unrecorded"]))
+S5.events["A2"] = [{"event": "plan", "total": 4, "rows": [901, 902, 903, 904]}]
+rs5 = job_row_state(S5, "A2", res5, chain=["A", "B"])
+check("체인의 발행 확정은 재실행 대상에서 모두 빠진다", rs5["left"] == [],
+      str(rs5["left"]))
+check("빈 작업 번호를 섞어도 집계가 깨지지 않는다",
+      job_results(S5, "", ["A", ""])["ok"] == 3)
+
+# ══════════════════════════════════════════════════════════════════
+head("⑪⑫ Agent 1.3.3 호환 · 검수용 흐름 회귀")
+# ══════════════════════════════════════════════════════════════════
+known = {"--brand", "--account", "--account-name", "--login-id", "--ref-tab",
+         "--media", "--deficiency", "--kind", "--ref-kind", "--url",
+         "--product-url", "--count", "--sheet-media", "--sheet-date",
+         "--sheet-campaign", "--sheet-product", "--batch", "--date",
+         "--campaign", "--rows", "--mode", "--content-from", "--start",
+         "--on-error", "--no-sheet", "--publish", "--headless", "--events",
+         "--out-dir", "--chunk-imgs", "--copy-mode", "--delay-min",
+         "--delay-max", "--show-window"}
+flags = {a for a in mkjob(200).to_argv() if a.startswith("--")}
+check("새 CLI 플래그를 만들지 않았다(1.3.3 이 모르는 인자 없음)",
+      flags <= known, str(sorted(flags - known)))
+check("발행 모듈을 바꾸지 않았다(v2/run_production.py 무변경)",
+      "BATCH_SIZE" not in (ROOT / "v2" / "run_production.py")
+      .read_text(encoding="utf-8"))
+check("배치 모듈은 보존돼 있다(설치본 호환 · 미사용)",
+      "BATCH_SIZE = 10" in (ROOT / "v2" / "batch_plan.py")
+      .read_text(encoding="utf-8"))
+rv = mkjob(5, flow="review").to_argv()
+check("검수용 — 생성 개수(--count)가 그대로다",
+      "--count" in rv and rv[rv.index("--count") + 1] == "5")
+check("검수용 — 실전용 전용 인자가 섞이지 않는다",
+      "--rows" not in rv and "--mode" not in rv)
+check("실전용 — 발행 간격 기본값을 건드리지 않았다",
+      "--delay-min" not in flags and "--delay-max" not in flags)
+
+# ══════════════════════════════════════════════════════════════════
+head("정리")
+# ══════════════════════════════════════════════════════════════════
+print(f"  임시 폴더: {os.environ['BLOG_DATA_DIR']}")
+print(f"  임시 큐  : {tmpq} · {tmpq2} · {tmpq3}")
+print("  실제 발행 0건 · 운영 큐/시트/Supabase 접근 0회")
+if fails:
+    print(f"\n실패 {len(fails)}건:")
+    for f in fails:
+        print(f"  - {f}")
+    sys.exit(1)
+print("\n전부 통과 [o]")

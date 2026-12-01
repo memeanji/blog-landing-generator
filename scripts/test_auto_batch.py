@@ -171,13 +171,14 @@ TREE = ast.parse(APP)
 NS: dict = {"st": ST, "batch_plan": bp, "queue_store": queue_store, "Job": Job,
             "chr": chr, "submit_guarded": fake_submit_guarded,
             "submit_session_job": fake_submit_session_job}
-WANT = ("session_ready", "plan_results", "plan_client_key", "published_rows_of",
+WANT = ("session_ready", "collect_results", "plan_results", "plan_client_key",
+        "published_rows_of",
         "plan_session_ok", "_job_status", "advance_plan")
 for _n in TREE.body:
     if isinstance(_n, ast.FunctionDef) and _n.name in WANT:
         exec(compile(ast.Module([_n], []), "streamlit_app.py", "exec"), NS)
 missing = [w for w in WANT if w not in NS]
-check("화면에서 함수 7개를 꺼냈다", not missing, str(missing))
+check("화면에서 함수 8개를 꺼냈다(단일 작업 전환 후)", not missing, str(missing))
 
 session_ready = NS["session_ready"]
 plan_results = NS["plan_results"]
