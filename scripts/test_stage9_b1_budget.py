@@ -421,7 +421,8 @@ set_lines = [ln.strip() for ln in APP.split(chr(10))
              if '_auto_refresh"] = True' in ln]
 check("★`_auto_refresh = True` 를 쓰는 곳은 발행 감시 **한 곳**뿐",
       len(set_lines) == 1, str(set_lines))
-pub = APP.split("watch_run = store.get(running_id)")[1][:400]
+#  ★2026-12-01 단일 작업 — 감시 블록의 앵커가 바뀌었다(running_id -> rec).
+pub = APP.split('render_progress(store, rec, "실행 진행 상황")')[1][:400]
 check("  발행 감시 블록에 예산이 없다(watch_login 미사용)",
       "watch_login" not in pub and "_auto_refresh" in pub)
 login_blk = APP.split("elif job_state in RUNNING_STATES:")[1][:1200]

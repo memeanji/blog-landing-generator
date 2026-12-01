@@ -413,8 +413,14 @@ check("로그아웃 대기는 해제된다", login_state.clear_logout_pending("l
 # ══════════════════════════════════════════════════════════════════
 head("6. 기존 동작 보존")
 # ══════════════════════════════════════════════════════════════════
-check("BATCH_SIZE 는 10 그대로다", batch_plan.BATCH_SIZE == 10,
-      str(batch_plan.BATCH_SIZE))
+#  ★2026-12-01 — 화면은 더 이상 10건으로 나누지 않는다(단일 작업). 이 검사는
+#    "설치본(Agent)에 batch_plan 모듈이 그대로 들어 있나"(호환) 를 본다. 화면의
+#    단일 작업 구조는 `scripts/test_single_job.py` 가 검증한다.
+check("배치 모듈은 보존돼 있다(설치본 호환 · 화면 미사용)",
+      batch_plan.BATCH_SIZE == 10, str(batch_plan.BATCH_SIZE))
+check("화면은 10건으로 나누지 않는다(단일 작업)",
+      "batch_plan.create(" not in (ROOT / "streamlit_app.py")
+      .read_text(encoding="utf-8"))
 check("10건은 1배치다", batch_plan.split(10) == [10], str(batch_plan.split(10)))
 check("25건은 [10,10,5] 그대로다", batch_plan.split(25) == [10, 10, 5],
       str(batch_plan.split(25)))
