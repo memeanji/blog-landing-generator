@@ -104,9 +104,10 @@ NS: dict = {"st": ST, "queue_store": queue_store, "Job": Job, "re": _re,
             "chr": chr}
 WANT = ("collect_results", "published_rows_of", "job_results",
         "job_target_rows", "job_row_state", "open_run_job",
-        "run_client_key", "retry_client_key", "bump_run_attempt")
+        "run_client_key", "retry_client_key", "bump_run_attempt",
+        "job_chain")
 CONST = ("RUN_CHAIN_KEY", "RUN_ATTEMPT_KEY", "PUB_START_RE", "PUB_DONE_RE",
-         "RUNNING_STATES")
+         "RUNNING_STATES", "RETRY_KEY_RE")
 for _n in TREE.body:
     take = (isinstance(_n, ast.FunctionDef) and _n.name in WANT)
     if isinstance(_n, ast.Assign):
@@ -125,6 +126,7 @@ open_run_job = NS["open_run_job"]
 run_client_key = NS["run_client_key"]
 retry_client_key = NS["retry_client_key"]
 bump_run_attempt = NS["bump_run_attempt"]
+job_chain = NS["job_chain"]
 RUN_ATTEMPT_KEY = NS["RUN_ATTEMPT_KEY"]
 
 
@@ -192,7 +194,7 @@ check("진행률을 발행 완료 건수로 센다",
 # ══════════════════════════════════════════════════════════════════
 head("② 1/10/23/50/100/200건 — 작업 하나 · --count N 그대로")
 # ══════════════════════════════════════════════════════════════════
-for n in (1, 10, 23, 50, 100, 200):
+for n in (1, 10, 17, 20, 23, 50, 100, 200):
     argv = mkjob(n).to_argv()
     has = "--count" in argv and argv[argv.index("--count") + 1] == str(n)
     check(f"{n:>3}건 — --count {n} 하나로 전달", has and argv.count("--count") == 1,
@@ -516,11 +518,14 @@ rsAll = job_row_state(S6, "R", resAll, chain=["F"])
 check("합산 — 재실행 뒤 남은 미발행 0건", rsAll["left"] == [], str(rsAll["left"]))
 check("합산 — 발행 확정에 48건이 모두 들어간다",
       len(rsAll["published"]) == 48, str(len(rsAll["published"])))
-#  ★알려진 제약 — 화면 상단 진행률 **바**는 '지금 보고 있는 작업' 기준이다
-#    (재실행 작업이면 16/16). 합산 48건은 그 아래 건별 집계에 나온다.
-#    전체 48/50 을 바에 띄우려면 화면 수정이 필요하다(2026-12-01 보고).
-check("진행률 바는 현재 작업 기준이다(알려진 제약 — 보고됨)",
-      'pub_n / max(1, total_n)' in APP)
+#  ★A안(2026-12-01 승인) — 진행률 바는 **최초 요청 건수** 기준이다.
+check("진행률 바가 최초 요청 건수 기준이다(A안)",
+      'res["ok"] / max(1, all_total)' in APP)
+check("현재 재실행 작업 진행률은 보조 문구로 보여 준다",
+      "지금 보고 있는 **재실행 작업** 진행률" in APP)
+check("원본 작업을 재실행 키로 되찾는다(새로고침·재접속 복구)",
+      "RETRY_KEY_RE" in APP and "def job_chain(" in APP
+      and "run_chain = job_chain(store, run_id, run_chain)" in APP)
 
 # ══════════════════════════════════════════════════════════════════
 head("⑯ 기존 로그인 · 계정 선택 경로 무변경")
@@ -595,6 +600,104 @@ else:
                      if a.encode("utf-8") not in blob]
     check("화면이 보내는 모든 CLI 인자를 설치본이 안다", not missing_flags,
           str(missing_flags))
+
+# ==================================================================
+head("⑱ A안 — 전체 진행률 합산 (20건 예시 · 다중 재실행)")
+# ==================================================================
+#  사용자 예시 그대로: 최초 20건 → 12건 발행 · 1건 불확실 · 7건 재실행 전부 성공
+#                      → 전체 19/20 (95%) · 현재 재실행 작업 7/7 (100%)
+S7 = FakeStore()
+R20 = list(range(2001, 2021))
+first12, unsure1, retry7 = R20[:12], R20[12:13], R20[13:]
+S7.jobs["O"] = {"id": "O", "kind": "run", "status": "failed", "total": 20,
+                "published": ["u"] * 12, "target_agent": "dev-A",
+                "client_key": "run:repurely:production:acc1:dev-A:create:1201::20:a0",
+                "job": mkjob(20).to_dict()}
+S7.events["O"] = ([{"event": "plan", "total": 20, "rows": R20}]
+                  + pub_events(first12))
+S7.logs["O"] = "\n".join(
+    [f"10:00:00 [{i + 1}/20] 댓글 허용 OFF 확인 · 발행 완료: u{r}"
+     for i, r in enumerate(first12)]
+    + ["10:20:00 ════ [13/20] 발행 — 18초 대기 후 ════"])
+#  재실행 작업 — 멱등성 키에 원본 번호가 들어 있다
+S7.jobs["T"] = {"id": "T", "kind": "run", "status": "done", "total": 7,
+                "published": ["u"] * 7, "target_agent": "dev-A",
+                "client_key": "retry:O:" + ",".join(str(r) for r in retry7),
+                "job": mkjob(7, rows=",".join(str(r) for r in retry7)).to_dict()}
+S7.events["T"] = ([{"event": "plan", "total": 7, "rows": retry7}]
+                  + pub_events(retry7))
+S7.logs["T"] = "\n".join(
+    f"11:00:00 [{i + 1}/7] 댓글 허용 OFF 확인 · 발행 완료: u{r}"
+    for i, r in enumerate(retry7))
+
+chain = job_chain(S7, "T")
+check("재실행 키로 원본을 되찾는다(화면 상태 없이도)", chain == ["O", "T"],
+      str(chain))
+resA = job_results(S7, "", chain)
+rsA = job_row_state(S7, "T", res=resA, chain=chain)
+origin_total = int(S7.get(chain[0])["total"])
+check("최초 요청 건수 20건을 원본에서 읽는다", origin_total == 20,
+      str(origin_total))
+check("전체 발행 완료 19건(12+7)", resA["ok"] == 19, str(resA["ok"]))
+check("전체 진행률 19/20 = 95.0%",
+      f"{resA['ok'] / origin_total * 100:.1f}" == "95.0")
+check("현재 재실행 작업 진행률 7/7 = 100%",
+      len(S7.get("T")["published"]) == 7 and int(S7.get("T")["total"]) == 7)
+check("대상은 **최초 20행** 기준이다(재실행 7행이 아니다)",
+      rsA["target"] == R20, str(len(rsA["target"])))
+check("발행 여부 확인 필요 1건", rsA["uncertain"] == unsure1,
+      str(rsA["uncertain"]))
+check("남은 미발행 0건", rsA["left"] == [], str(rsA["left"]))
+
+#  ── 여러 차례 재실행 — 같은 행이 두 작업에 나와도 **한 번만** 센다 ──
+S7.jobs["T2"] = {"id": "T2", "kind": "run", "status": "done", "total": 7,
+                 "published": ["u"] * 7, "target_agent": "dev-A",
+                 "client_key": "retry:T:" + ",".join(str(r) for r in retry7),
+                 "job": mkjob(7).to_dict()}
+S7.events["T2"] = ([{"event": "plan", "total": 7, "rows": retry7}]
+                   + pub_events(retry7))          # ★같은 7행을 또 발행한 기록
+S7.logs["T2"] = S7.logs["T"]
+chain2 = job_chain(S7, "T2")
+check("재실행의 재실행도 한 줄로 이어진다", chain2 == ["O", "T", "T2"],
+      str(chain2))
+res2x = job_results(S7, "", chain2)
+check("같은 행의 published 가 중복 합산되지 않는다(19건 그대로)",
+      res2x["ok"] == 19, str(res2x["ok"]))
+check("전체 진행률도 그대로 95.0%",
+      f"{res2x['ok'] / origin_total * 100:.1f}" == "95.0")
+rs2x = job_row_state(S7, "T2", res=res2x, chain=chain2)
+check("중복 재실행 뒤에도 대상은 20행", rs2x["target"] == R20)
+check("중복 재실행 뒤에도 불확실 1건", rs2x["uncertain"] == unsure1,
+      str(rs2x["uncertain"]))
+check("중복 재실행 뒤에도 미발행 0건", rs2x["left"] == [])
+check("발행 확정 19행이 모두 집계된다", len(rs2x["published"]) == 19,
+      str(len(rs2x["published"])))
+
+#  ── 불확실 행이 뒤 재실행에서 실제로 발행되면 불확실이 풀린다 ──
+S7.jobs["T3"] = {"id": "T3", "kind": "run", "status": "done", "total": 1,
+                 "published": ["u"], "target_agent": "dev-A",
+                 "client_key": "retry:T2:" + str(unsure1[0]),
+                 "job": mkjob(1).to_dict()}
+S7.events["T3"] = ([{"event": "plan", "total": 1, "rows": unsure1}]
+                   + pub_events(unsure1))
+S7.logs["T3"] = f"12:00:00 [1/1] 댓글 허용 OFF 확인 · 발행 완료: u{unsure1[0]}"
+chain3 = job_chain(S7, "T3")
+res3 = job_results(S7, "", chain3)
+rs3 = job_row_state(S7, "T3", res=res3, chain=chain3)
+check("사람이 확인해 재발행하면 전체 20/20 이 된다", res3["ok"] == 20,
+      str(res3["ok"]))
+check("그때 불확실은 0건이 된다", rs3["uncertain"] == [],
+      str(rs3["uncertain"]))
+check("고리(순환)에 걸리지 않는다(10단계 제한)",
+      len(job_chain(S7, "T3")) <= 10)
+
+#  ── Dry-run 은 줄에 섞이지 않는다(키가 retry: 가 아니다) ──
+S7.jobs["D"] = {"id": "D", "kind": "run", "status": "done", "total": 20,
+                "published": [], "target_agent": "dev-A",
+                "client_key": "run:repurely:production:acc1:dev-A:create:1201::20:a9",
+                "job": dict(mkjob(20).to_dict(), dry_run=True, publish=False)}
+check("Dry-run 작업은 자기 혼자 한 줄이다", job_chain(S7, "D") == ["D"],
+      str(job_chain(S7, "D")))
 
 # ══════════════════════════════════════════════════════════════════
 head("정리")

@@ -994,6 +994,36 @@ def open_run_job(store, device) -> dict | None:
     return None
 
 
+RETRY_KEY_RE = re.compile(r"^retry:([^:]+):")
+
+
+def job_chain(store, job_id: str, extra=()) -> list:
+    """이 작업의 **원본까지 거슬러 올라간** 작업 번호들(오래된 것부터).
+
+    ★재실행 작업의 멱등성 키에 원본 번호가 들어 있다(`retry:<원본>:<행>`).
+      그래서 화면 상태를 잃어도 — 새로고침·재접속 — 원본을 되찾아
+      **최초 요청 건수 기준 전체 진행률**을 그대로 복원할 수 있다.
+    ★재실행을 여러 번 해도 한 줄로 이어진다(재실행의 재실행도 같은 규칙).
+    ★큐를 **조회만** 한다. 고리(순환)에 걸리지 않게 10단계로 끊는다.
+    """
+    recs: dict = {}
+    cur = str(job_id or '')
+    for _ in range(10):
+        if not cur or cur in recs:
+            break
+        rec = store.get(cur) or {}
+        recs[cur] = rec
+        m = RETRY_KEY_RE.match(str(rec.get('client_key') or ''))
+        cur = m.group(1) if m else ''
+    for j in (extra or ()):
+        if j and j not in recs:
+            recs[j] = store.get(j) or {}
+    #  만든 시각 순으로 세운다(원본 → 재실행 → 재실행의 재실행)
+    return [j for _, j in sorted(
+        ((str((recs[j] or {}).get('created_at') or ''), j)
+         for j in recs), key=lambda t: (t[0], t[1]))]
+
+
 def job_results(store, job_id: str, chain=()) -> dict:
     """작업 하나(재실행 이전 작업까지 묶어)의 **건별 성공/실패**."""
     jids = [j for j in list(chain or []) if j] + ([job_id] if job_id else [])
@@ -1033,33 +1063,47 @@ def job_row_state(store, job_id: str, res: dict, chain=()) -> dict:
                       -> 자동 재발행 금지. 사람이 블로그를 확인해야 한다.
         · 미발행    = 대상 행에서 위 둘을 뺀 나머지(실패 + 아예 시도 안 한 행)
     """
-    rows = job_target_rows(store, job_id)
+    jids = [j for j in list(chain or []) if j]
+    if job_id and job_id not in jids:
+        jids.append(job_id)
+    #  ★대상 행은 **줄의 첫 작업**(= 최초 요청) 기준이다. 재실행 작업의
+    #    대상(남은 행)만 보면 전체 몇 건 중 몇 건인지 알 수 없다.
+    rows = job_target_rows(store, jids[0]) if jids else []
+    #  ★발행 확정은 줄 전체에서 모은다 — 같은 행이 여러 작업에 나와도
+    #    번호로 모으므로 **중복 합산되지 않는다**.
     done: list = []
-    for jid in [j for j in list(chain or []) if j] + ([job_id] if job_id else []):
+    for jid in jids:
         for r in published_rows_of(store, jid):
             if r not in done:
                 done.append(r)
     #  실패가 **확정된** 행은 불확실이 아니다(발행되지 않았음이 로그에 남는다)
     failed = {int(r) for r in (res or {}).get("failed_rows") or []
               if str(r).strip().isdigit()}
-    try:
-        text, _ = store.read_log(job_id)
-    except Exception:                                          # noqa: BLE001
-        text = ""
-    touched: set = set()
-    for ln in (text or "").splitlines():
-        m = PUB_DONE_RE.search(ln) or PUB_START_RE.search(ln)
-        if m:
-            touched.add(int(m.group(1)))
+    #  ★불확실은 **작업마다 그 작업의 대상 목록으로** 센다 — 로그의
+    #    `[n/total]` 순번은 그 작업의 대상 순서라서, 다른 작업의 목록에
+    #    대입하면 엉뚱한 행을 가리킨다.
     seen = set(done)
     uncertain: list = []
-    for n in sorted(touched):
-        if not (1 <= n <= len(rows)):
+    for jid in jids:
+        rows_j = job_target_rows(store, jid)
+        if not rows_j:
             continue
-        row = rows[n - 1]
-        if row in seen or row in failed or row in uncertain:
+        try:
+            text, _ = store.read_log(jid)
+        except Exception:                                      # noqa: BLE001
             continue
-        uncertain.append(row)
+        touched: set = set()
+        for ln in (text or "").splitlines():
+            m = PUB_DONE_RE.search(ln) or PUB_START_RE.search(ln)
+            if m:
+                touched.add(int(m.group(1)))
+        for n in sorted(touched):
+            if not (1 <= n <= len(rows_j)):
+                continue
+            row = rows_j[n - 1]
+            if row in seen or row in failed or row in uncertain:
+                continue
+            uncertain.append(row)
     left = [r for r in rows if r not in seen and r not in uncertain]
     return {"target": rows, "published": done,
             "uncertain": uncertain, "left": left}
@@ -3115,23 +3159,43 @@ with left:
             #    재실행 버튼이 열리면 **실수로 실제 발행**이 된다(절대 금지).
             is_dry = (bool((rec.get("job") or {}).get("dry_run"))
                       or not bool((rec.get("job") or {}).get("publish")))
+            #  ★전체 진행률 - **최초 요청 건수** 기준으로 센다(2026-12-01).
+            #    재실행 작업을 보고 있어도 '7/7' 이 아니라 '19/20' 이 메인이다.
+            #    원본은 재실행 키(`retry:<원본>:<행>`)로 되찾으므로 새로고침·
+            #    재접속으로 화면 상태를 잃어도 그대로 복원된다.
+            run_chain = job_chain(store, run_id, run_chain)
+            st.session_state[RUN_CHAIN_KEY] = run_chain
+            origin = store.get(run_chain[0]) if run_chain else None
+            all_total = int((origin or rec).get("total") or 0)
             total_n = int(rec.get("total") or 0)
             pub_n = len(list(rec.get("published") or []))
+            is_retry = bool(run_chain) and run_id != run_chain[0]
+            #  ★같은 행은 여러 번 재실행해도 **한 번만** 센다
+            #    (`collect_results` 가 행 번호로 모은다).
+            res = job_results(store, "", run_chain)
             st.markdown(f"#### 발행 진행 - {rec.get('title') or run_id}")
-            if total_n:
-                st.progress(min(1.0, pub_n / max(1, total_n)),
-                            text=f"발행 {pub_n}/{total_n}건 "
-                                 f"({pub_n / total_n * 100:.1f}%)")
+            if all_total:
+                st.progress(min(1.0, res["ok"] / max(1, all_total)),
+                            text=f"전체 {res['ok']}/{all_total}건 "
+                                 f"({res['ok'] / all_total * 100:.1f}%)")
             else:
-                st.progress(0.0, text=f"발행 {pub_n}건 - 대상 건수를 아직 받지 "
-                                      f"못했습니다(시트 조회 중입니다)")
+                st.progress(0.0, text=f"발행 {res['ok']}건 - 대상 건수를 아직 "
+                                      f"받지 못했습니다(시트 조회 중입니다)")
+            if is_retry:
+                st.caption(f"· 지금 보고 있는 **재실행 작업** 진행률: "
+                           f"{pub_n}/{total_n}건"
+                           + (f" ({pub_n / total_n * 100:.0f}%)"
+                              if total_n else "")
+                           + f" · 위 진행률은 **최초 요청 {all_total}건** "
+                             f"기준입니다(재실행까지 합산).")
+            elif len(run_chain) > 1:
+                st.caption(f"· 재실행 {len(run_chain) - 1}회분까지 합산한 "
+                           f"전체 진행률입니다.")
             if status in RUNNING_STATES:
                 st.caption("· 이 화면을 닫거나 다른 탭으로 가셔도 **발행은 계속됩니다** "
                            "- 돌아와서 다시 열면 진행 상태가 그대로 보입니다.")
 
-            #  ★앞서 돌린 작업(재실행 이전)까지 함께 센다 - 이미 발행한 건이
-            #    집계에서 사라지면 같은 행을 또 발행할 위험이 생긴다.
-            res = job_results(store, run_id, run_chain)
+            #  (res 는 위에서 줄 전체로 계산했다 - 재실행 이전 작업까지 포함)
             if res["items"]:
                 #  ★발행 완료와 시트 기록 완료는 **다른 사실**이다 - 따로 보여 준다.
                 st.caption(f"· 발행 완료 {res['ok']}건 · 시트 기록 확인 "
@@ -3228,8 +3292,9 @@ with left:
                         label="미발행 재실행 작업",
                         client_key=retry_client_key(run_id, left_rows))
                     if r2.ok:
-                        st.session_state[RUN_CHAIN_KEY] = (
-                            run_chain + ([run_id] if run_id else []))
+                        #  run_chain 에는 지금 작업이 이미 들어 있다
+                        #  (새 작업은 다음 렌더에서 키로 이어 붙는다).
+                        st.session_state[RUN_CHAIN_KEY] = run_chain
                         st.session_state["job_id"] = r2.job_id
                         st.rerun()
                 if cc[1].button("작업 닫기", use_container_width=True,
