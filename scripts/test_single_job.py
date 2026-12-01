@@ -428,6 +428,175 @@ check("실전용 — 발행 간격 기본값을 건드리지 않았다",
       "--delay-min" not in flags and "--delay-max" not in flags)
 
 # ══════════════════════════════════════════════════════════════════
+head("⑬ 17건 · 상한 · 0=전부 — 요청 2차 점검 (2026-12-01)")
+# ══════════════════════════════════════════════════════════════════
+argv17 = mkjob(17).to_argv()
+check("17건 — --count 17 하나로 전달",
+      "--count" in argv17 and argv17[argv17.index("--count") + 1] == "17"
+      and argv17.count("--count") == 1)
+check("화면 입력 상한 200건 유지", "max_value=200" in APP)
+#  ★0=전부 는 `--count` 를 **아예 보내지 않는다** → 설치본이 매칭된 행 전부를
+#    처리한다. 즉 **200건 상한이 적용되지 않는다**(알려진 제약 · 2026-12-01 보고).
+#    여기서는 '상한이 걸린다' 고 거짓으로 통과시키지 않고 실제 동작을 못박는다.
+argv0 = mkjob(0).to_argv()
+check("0=전부 는 --count 를 보내지 않는다(알려진 제약 — 상한 미적용)",
+      "--count" not in argv0, " ".join(argv0[-4:]))
+check("설치본은 --count 가 있을 때만 건수를 자른다(상한 로직 없음)",
+      "if args.count and args.count > 0:" in
+      (ROOT / "v2" / "run_production.py").read_text(encoding="utf-8"))
+
+# ══════════════════════════════════════════════════════════════════
+head("⑭ 같은 건수 · 다른 대상 행 / 실행 중 작업 닫기")
+# ══════════════════════════════════════════════════════════════════
+ST.session_state.clear()
+
+
+def k(date="1201", camp="g_i_b_o_l_1201", count=23, mode="create",
+      acc=None, dev=None):
+    return run_client_key("production", Brand(), acc or Account(),
+                          dev or DEV, mode, date, camp, count)
+
+
+check("접두사(대상 그룹)가 다르면 다른 작업이다", k(camp="g_i_b_o_n_1201") != k())
+check("방식(create/convert)이 다르면 다른 작업이다", k(mode="convert") != k())
+
+
+class Acc2(Account):
+    id = "acc2"
+
+
+check("계정이 다르면 다른 작업이다", k(acc=Acc2()) != k())
+check("PC 가 다르면 다른 작업이다", k(dev={"device_id": "dev-B"}) != k())
+#  ★알려진 제약 — 키에 **대상 행 목록**은 들어가지 않는다(행은 에이전트가 시트를
+#    조회해야 알 수 있어, 화면이 제출하는 시점에는 알 수 없다). 그래서 날짜·접두사·
+#    건수가 모두 같은데 시트의 대상 행만 바뀐 경우에는 같은 키가 된다.
+#    → 그 경우 큐는 **기존 작업을 돌려주고 새로 넣지 않는다**(중복 발행은 없다).
+import inspect as _inspect                                     # noqa: E402
+
+check("키는 대상 행을 입력으로 받지 않는다(알려진 제약 — 보고됨)",
+      "rows" not in _inspect.signature(run_client_key).parameters,
+      str(list(_inspect.signature(run_client_key).parameters)))
+check("[작업 닫기] 뒤에는 같은 조건도 새 작업이 된다", (lambda before:
+      (bump_run_attempt(), k() != before)[1])(k()))
+
+# ══════════════════════════════════════════════════════════════════
+head("⑮ 최초 + 재실행 진행률 합산 (50건 예시)")
+# ══════════════════════════════════════════════════════════════════
+#  최초 50건 중 32건 발행 · 2건 불확실 · 16건 재실행 → 재실행 16건 전부 성공
+S6 = FakeStore()
+first_rows = list(range(1001, 1051))
+done32 = first_rows[:32]
+unsure2 = first_rows[32:34]
+left16 = first_rows[34:]
+S6.jobs["F"] = {"id": "F", "kind": "run", "status": "failed", "total": 50,
+                "published": ["u"] * 32, "target_agent": "dev-A",
+                "job": mkjob(50).to_dict()}
+S6.events["F"] = ([{"event": "plan", "total": 50, "rows": first_rows}]
+                  + pub_events(done32))
+S6.logs["F"] = "\n".join(
+    [f"10:00:00 [{i + 1}/50] 댓글 허용 OFF 확인 · 발행 완료: u{r}"
+     for i, r in enumerate(done32)]
+    + [f"10:30:00 ════ [{33 + j}/50] 발행 — 15초 대기 후 ════"
+       for j in range(2)])
+resF = job_results(S6, "F")
+rsF = job_row_state(S6, "F", resF)
+check("최초 — 발행 확정 32건", len(rsF["published"]) == 32,
+      str(len(rsF["published"])))
+check("최초 — 불확실 2건", rsF["uncertain"] == unsure2, str(rsF["uncertain"]))
+check("최초 — 재실행 대상 16건", rsF["left"] == left16, str(len(rsF["left"])))
+#  재실행 작업(16건) 전부 성공
+S6.jobs["R"] = {"id": "R", "kind": "run", "status": "done", "total": 16,
+                "published": ["u"] * 16, "target_agent": "dev-A"}
+S6.events["R"] = ([{"event": "plan", "total": 16, "rows": left16}]
+                  + pub_events(left16))
+resAll = job_results(S6, "R", ["F"])
+check("합산 — 발행 완료 48건(32+16)", resAll["ok"] == 48, str(resAll["ok"]))
+check("합산 — 48/50 = 96.0%", f"{resAll['ok'] / 50 * 100:.1f}" == "96.0")
+rsAll = job_row_state(S6, "R", resAll, chain=["F"])
+check("합산 — 재실행 뒤 남은 미발행 0건", rsAll["left"] == [], str(rsAll["left"]))
+check("합산 — 발행 확정에 48건이 모두 들어간다",
+      len(rsAll["published"]) == 48, str(len(rsAll["published"])))
+#  ★알려진 제약 — 화면 상단 진행률 **바**는 '지금 보고 있는 작업' 기준이다
+#    (재실행 작업이면 16/16). 합산 48건은 그 아래 건별 집계에 나온다.
+#    전체 48/50 을 바에 띄우려면 화면 수정이 필요하다(2026-12-01 보고).
+check("진행률 바는 현재 작업 기준이다(알려진 제약 — 보고됨)",
+      'pub_n / max(1, total_n)' in APP)
+
+# ══════════════════════════════════════════════════════════════════
+head("⑯ 기존 로그인 · 계정 선택 경로 무변경")
+# ══════════════════════════════════════════════════════════════════
+check("로그인 판정 로직 그대로",
+      'logged_in = bool(info["state_exists"])' in APP
+      and "ready = bool(agent_ready) and logged_in" in APP)
+check("실행 준비(세션) 경로 그대로", "session_job(store, account, brand)" in APP
+      and "session_ready(store, last_login)" in APP)
+check("계정 해석은 기존 함수를 그대로 쓴다",
+      "accounts.ensure_for_tab(" in APP)
+check("다른 PC 작업을 집지 않는 기존 가드 유지", "def running_job(" in APP)
+check("로그아웃 대기 계정의 발행 차단 유지", "logout_block(" in APP)
+
+# ══════════════════════════════════════════════════════════════════
+head("⑰ 설치본 Agent 1.3.4 직접 검증 (바이너리)")
+# ══════════════════════════════════════════════════════════════════
+import hashlib                                                 # noqa: E402
+import re as _re2                                              # noqa: E402
+import zlib                                                    # noqa: E402
+
+EXE = (Path(os.environ.get("LOCALAPPDATA") or "")
+       / "Programs" / "BlogLandingAgent" / "BlogLandingAgent.exe")
+if not EXE.exists():
+    print("  (건너뜀) 설치본이 없습니다 — 소스 기준 검증만 유효합니다")
+    print(f"           찾은 경로: {EXE}")
+else:
+    raw = EXE.read_bytes()
+    streams = []
+    for m in _re2.finditer(rb"\x78\x9c", raw):
+        try:
+            streams.append(zlib.decompressobj()
+                           .decompress(raw[m.start():m.start() + 400_000]))
+        except Exception:                                      # noqa: BLE001
+            pass
+    blob = b"\x00".join(streams)
+    vers = sorted({v.group().decode() for s in streams
+                   if b"AGENT_VERSION" in s
+                   for v in _re2.finditer(rb"1\.\d\.\d", s)})
+    check("설치본 버전이 1.3.4 다", vers == ["1.3.4"], str(vers))
+    #  빌드 기록의 해시와 맞으면 **설치본 = 그 커밋의 소스** 가 증명된다
+    rec = ROOT / "installer" / "BUILD_1.3.4-20261105.md"
+    want = ""
+    if rec.exists():
+        m = _re2.search(r"1\.3\.4 Agent exe.*?`([0-9a-f]{64})`",
+                        rec.read_text(encoding="utf-8"), _re2.S)
+        want = m.group(1) if m else ""
+    got = hashlib.sha256(raw).hexdigest()
+    check("설치본이 1.3.4 빌드 기록의 해시와 같다(소스 동일성 증명)",
+          bool(want) and got == want, got[:16] + "…")
+    for s, label in (
+            ("--rows", "행 지정 재실행"), ("--count", "건수 전달"),
+            ("--mode", "실전 방식"), ("--content-from", "본문 출처"),
+            ("--start", "시작 번호"), ("--on-error", "행 실패 처리"),
+            ("--no-sheet", "시트 기록 생략"), ("--publish", "실제 발행"),
+            ("--events", "이벤트 출력"), ("--ref-tab", "기준랜딩 탭"),
+            ("published", "발행 완료 이벤트"),
+            ("post_failed", "행 실패 이벤트"),
+            ("sheet_mark_done", "시트 기록 단계 이벤트"),
+            ("run_finished", "실행 종료 이벤트"),
+            ("row_filter", "--rows 선별 이벤트"),
+            ("mark_row_done", "시트 완료 기록"),
+            ("write_blog_link_row", "블로그 링크 기록"),
+            ("v2.run_production", "실전 발행 모듈"),
+            ("v2.run", "검수 모듈"),
+            ("claim_job", "큐 claim"), ("finish_job", "큐 finish"),
+            ("agent_heartbeat", "하트비트")):
+        check(f"설치본 1.3.4 — {label} ({s})", s.encode("utf-8") in blob)
+    #  ★화면이 쓰는 인자·이벤트 중 설치본에 없는 것이 하나라도 있으면 실패다
+    mine = {a for a in mkjob(200).to_argv() if a.startswith("--")}
+    missing_flags = [a for a in sorted(mine)
+                     if a.encode("utf-8") not in blob]
+    check("화면이 보내는 모든 CLI 인자를 설치본이 안다", not missing_flags,
+          str(missing_flags))
+
+# ══════════════════════════════════════════════════════════════════
 head("정리")
 # ══════════════════════════════════════════════════════════════════
 print(f"  임시 폴더: {os.environ['BLOG_DATA_DIR']}")
